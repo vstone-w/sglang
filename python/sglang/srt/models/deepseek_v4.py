@@ -3692,9 +3692,9 @@ def _gather_late_layer_ids(
 def _needs_cp_tail_scatter(
     tail: Optional[LateLayerTail], forward_batch: ForwardBatch
 ) -> bool:
-    """CUDA prefill CP with a replay tail: the CP gather reads this rank's full
+    """Prefill CP with a replay tail: the CP gather reads this rank's full
     layout, so the tail rows go back even when DSpark captures."""
-    return _is_cuda and tail is not None and is_cp_active(forward_batch)
+    return (_is_cuda or _is_npu) and tail is not None and is_cp_active(forward_batch)
 
 
 def _scatter_tail_rows(
@@ -5134,9 +5134,11 @@ class DeepseekV4ForCausalLM(
         ):
             return CPLogitsInputs(input_ids, forward_batch)
 
-        tail = get_attn_backend().tail_forward_metadata.late_layer_tail
+        tail_metadata = get_attn_backend().tail_forward_metadata
+        tail = None if tail_metadata is None else tail_metadata.late_layer_tail
         if tail is None:
-            raise RuntimeError("CP bounded-tail logits require prepared tail metadata")
+            # Full-extend fallback: every row is already in the logits layout.
+            return CPLogitsInputs(input_ids, forward_batch)
         logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
         logits_metadata.extend_seq_lens = tail.extend_seq_lens
         logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
