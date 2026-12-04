@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DeepGEMM-Ascend weight packing and execution for routed FP4 Prefill."""
+"""DeepGEMM-Ascend weight packing and execution for FP4 MegaMoE."""
 
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from inspect import signature
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
@@ -30,6 +31,30 @@ def get_deepgemm_ascend():
     ):
         raise RuntimeError("The installed DeepGEMM lacks the Ascend MegaMoE API")
     return deep_gemm
+
+
+@lru_cache(maxsize=1)
+def require_deepgemm_shared_expert() -> None:
+    """Check the required Python and extension APIs before loading weights."""
+    provider = get_deepgemm_ascend()
+    extension = getattr(provider, "_C", None)
+    moe = getattr(extension, "fp8_fp4_mega_moe", None)
+    try:
+        shared_scale = (
+            "shared_routed_post_scale"
+            in signature(provider.fp8_fp4_mega_moe).parameters
+        )
+    except (TypeError, ValueError):
+        shared_scale = False
+    if (
+        not shared_scale
+        or not callable(moe)
+        or "shared_routed_post_scale" not in (getattr(moe, "__doc__", None) or "")
+    ):
+        raise RuntimeError(
+            "DeepGEMM shared expert fusion requires the Shared Expert build. "
+            "Rebuild DeepGEMM-Ascend using 3rdparty/ascend/deepgemm/README.md."
+        )
 
 
 def _expert_pair(
@@ -76,8 +101,46 @@ def prepare_deepgemm_prefill_weights(layer: torch.nn.Module, *, up_first: bool) 
     layer._deepgemm_prefill_weights_ready = True
     layer._derived_weight_cache_error = (
         "Online weight updates are unsupported for packed Ascend DeepGEMM weights. "
-        "Restart the Prefill worker to load a different checkpoint."
+        "Restart the worker to load a different checkpoint."
     )
+
+
+class PackedSharedExpert(NamedTuple):
+    gate_up: tuple[torch.Tensor, torch.Tensor]
+    down: tuple[torch.Tensor, torch.Tensor]
+    routed_post_scale: float
+
+
+def pack_shared_weights(shared, routed_post_scale: float) -> PackedSharedExpert:
+    """Convert the NPU linear layout [K,N] with paired E8M0 scales to MegaMoE."""
+
+    def pair(linear):
+        weight, scales = linear.weight.detach(), linear.weight_scale_inv.detach()
+        if (
+            weight.ndim != 2
+            or weight.dtype != torch.float8_e4m3fn
+            or weight.size(0) % 64
+            or scales.shape != (weight.size(0) // 64, weight.size(1), 2)
+            or scales.element_size() != 1
+            or scales.device != weight.device
+            or linear.bias is not None
+        ):
+            raise ValueError(
+                "Expected a bias-free MXFP8 shared projection [K,N] with "
+                "paired E8M0 scales [K/64,N,2] on the same device; "
+                f"got weight {tuple(weight.shape)} ({weight.dtype}, {weight.device}), "
+                f"scales {tuple(scales.shape)} ({scales.dtype}, {scales.device})"
+            )
+        k, n = weight.shape
+        return (
+            weight.T.contiguous(),
+            scales.transpose(0, 1).contiguous().view(torch.int16).reshape(n, k // 64),
+        )
+
+    gate_up, down = get_deepgemm_ascend().transform_weights_for_mega_moe(
+        pair(shared.gate_up_proj), pair(shared.down_proj)
+    )
+    return PackedSharedExpert(gate_up, down, routed_post_scale)
 
 
 def run_deepgemm_prefill(
@@ -85,7 +148,8 @@ def run_deepgemm_prefill(
 ) -> torch.Tensor:
     rows = x.shape[0]
     if x.dtype != torch.bfloat16 or x.shape != (rows, config.hidden_size):
-        raise ValueError("DeepGEMM Prefill requires token-major BF16 activations")
+        raise ValueError("DeepGEMM MegaMoE requires token-major BF16 activations")
+    weights_in_buffer = False
     if rows:
         quant, scales = torch.ops.npu.npu_dynamic_mx_quant(
             x.contiguous(),
@@ -101,7 +165,10 @@ def run_deepgemm_prefill(
         # MegaGate may already have written these rows in place.
         if state.topk_ids.data_ptr() != sym_buffer.topk_idx.data_ptr():
             sym_buffer.topk_idx[:rows].copy_(state.topk_ids)
-        if state.topk_weights.data_ptr() != sym_buffer.topk_weights.data_ptr():
+        weights_in_buffer = (
+            state.topk_weights.data_ptr() == sym_buffer.topk_weights.data_ptr()
+        )
+        if not weights_in_buffer:
             sym_buffer.topk_weights[:rows].copy_(state.topk_weights)
     else:
         # A rank with no local tokens must still serve remote expert traffic.
@@ -111,12 +178,26 @@ def run_deepgemm_prefill(
         sym_buffer.topk_weights[:1].zero_()
 
     output = x.new_empty((max(rows, 1), config.hidden_size))
+    shared = getattr(config.layer, "_ascend_shared_weights", None)
+    shared_args = (
+        {
+            "shared_l1_weights": shared.gate_up,
+            "shared_l2_weights": shared.down,
+            # MegaGate writes already-scaled weights directly into the buffer.
+            "shared_routed_post_scale": (
+                1.0 if weights_in_buffer else shared.routed_post_scale
+            ),
+        }
+        if shared is not None
+        else {}
+    )
     get_deepgemm_ascend().fp8_fp4_mega_moe(
         output,
         _expert_pair(config.layer, "w13"),
         _expert_pair(config.layer, "w2"),
         sym_buffer,
+        **shared_args,
         activation_clamp=config.swiglu_limit,
         low_latency=getattr(state, "low_latency", False),
     )
-    return output[:rows]
+    return output if rows else output[:0]
