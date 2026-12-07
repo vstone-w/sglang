@@ -110,6 +110,17 @@ def _cuda_kernels(t: torch.Tensor) -> bool:
     return t.is_cuda and (is_cuda() or is_gfx95_supported())
 
 
+def _npu_hash_kernels(t: torch.Tensor) -> bool:
+    """True where the Ascend Triton hash kernel applies (dsv41_engram_triton).
+
+    Separate from ``_cuda_kernels`` because it is a different kernel, not the
+    same one on another device: triton-ascend cannot lower the axis-1
+    ``xor_sum``/``cumsum`` the CUDA kernel reduces with, so that file's
+    reduction shape is rewritten there.
+    """
+    return t.device.type == "npu" and envs.SGLANG_OPT_ENGRAM_NPU_TRITON.get()
+
+
 def _needs_fp8_byte_view() -> bool:
     """True on Ascend A5, whose index kernel implements no fp8 dtype: the engram
     tables there are gathered through a uint8 view; elsewhere they index directly."""
@@ -490,6 +501,33 @@ class EngramHasher(nn.Module):
                 extend_bs=extend_bs,
                 image_token_id=self.image_token_id,
                 mm_pad_shift=MM_PAD_SHIFT_VALUE,
+            )
+        elif _npu_hash_kernels(input_ids):
+            # One kernel for the window, the vocabulary map and the prime/XOR
+            # hash; the history commit below stays on `index_copy_`, which is
+            # already the non-syncing scatter on Ascend.
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_engram_triton import (
+                engram_hash_ids_npu,
+            )
+
+            hash_ids, tokens = engram_hash_ids_npu(
+                input_ids,
+                forward_batch.positions,
+                mode=kmode,
+                history=history,
+                token_map=self.token_map,
+                multipliers=self.multipliers,
+                primes=self.primes,
+                offsets=self.offsets,
+                pad_id=self.pad_id,
+                num_real=num_real,
+                req_slots=req_slots if hist_via_slots else None,
+                block=block,
+                row=row,
+                starts=starts,
+                image_token_id=self.image_token_id,
+                mm_pad_shift=MM_PAD_SHIFT_VALUE,
+                extend_bs=extend_bs,
             )
         else:
             hash_ids, tokens = self._torch_hash_ids(
