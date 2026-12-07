@@ -27,6 +27,13 @@ from .dsv41_flashmla_kv import align_mqa_weights
 
 # Query rows scored per prefill chunk (multiple of 8 for candidate_block_max 32B alignment).
 _PREFILL_CHUNK_ROWS = 8192
+_TOPK_ROW_ALIGNMENT_BYTES = 1024
+
+# Static per-(device, page_size) segment template [cap, 3] = (0, page_size, p * page_size).
+_SEG_COLS123_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+# Reusable read-only zero int32 buffer and scratch dummy int32 buffer per device.
+_ZERO_I32_CACHE: dict[torch.device, torch.Tensor] = {}
+_DUMMY_I32_CACHE: dict[torch.device, torch.Tensor] = {}
 
 
 @functools.cache
@@ -66,6 +73,131 @@ def _deepinfer_ops():
     )
 
 
+@functools.lru_cache(maxsize=16)
+def _cached_load_index_kv_kernel(block_size: int, index_batch_size: int):
+    try:
+        from deepinfer import PLATFORM
+
+        if not getattr(PLATFORM, "is_npu", False):
+            return None
+        from deepinfer.model_executor.layers.tilelang_ops import ops
+        from deepinfer.model_executor.layers.tilelang_ops.cache_common import (
+            FP4_INDEX_KV_FORMAT,
+        )
+
+        return ops.load_paged_kv_cache_tl(
+            FP4_INDEX_KV_FORMAT,
+            block_size,
+            index_batch_size=index_batch_size,
+        )
+    except Exception:
+        return None
+
+
+@functools.lru_cache(maxsize=32)
+def _cached_candidate_block_max_kernel(max_model_len: int, block_size: int):
+    try:
+        from deepinfer.model_executor.layers.tilelang_ops import ops
+
+        return ops.candidate_block_max_tl(max_model_len, block_size)
+    except Exception:
+        return None
+
+
+@functools.lru_cache(maxsize=16)
+def _cached_compact_lens_kernel(topk_blocks: int, block_size: int):
+    try:
+        from deepinfer.model_executor.layers.tilelang_ops import ops
+
+        return ops.get_candidate_compact_lens_tl(topk_blocks, block_size)
+    except Exception:
+        return None
+
+
+@functools.lru_cache(maxsize=16)
+def _cached_restore_candidates_kernel(
+    topk_tokens: int, topk_blocks: int, block_size: int
+):
+    try:
+        from deepinfer.model_executor.layers.tilelang_ops import ops
+
+        return ops.restore_candidate_indices_inplace_tl(
+            topk_tokens, topk_blocks, block_size, False
+        )
+    except Exception:
+        return None
+
+
+def _get_zero_i32(device: torch.device, n: int) -> torch.Tensor:
+    buf = _ZERO_I32_CACHE.get(device)
+    if buf is None or buf.numel() < n:
+        cap = max(8192, 1 << (max(1, n) - 1).bit_length())
+        buf = torch.zeros(cap, dtype=torch.int32, device=device)
+        _ZERO_I32_CACHE[device] = buf
+    return buf[:n]
+
+
+def _get_dummy_i32(device: torch.device, n: int) -> torch.Tensor:
+    buf = _DUMMY_I32_CACHE.get(device)
+    if buf is None or buf.numel() < n:
+        cap = max(8192, 1 << (max(1, n) - 1).bit_length())
+        buf = torch.empty(cap, dtype=torch.int32, device=device)
+        _DUMMY_I32_CACHE[device] = buf
+    return buf[:n]
+
+
+def _get_seg_cols123_template(
+    device: torch.device, page_size: int, total_segs: int
+) -> torch.Tensor:
+    key = (device, page_size)
+    buf = _SEG_COLS123_CACHE.get(key)
+    if buf is None or buf.shape[0] < total_segs:
+        cap = max(4096, 1 << (max(1, total_segs) - 1).bit_length())
+        cpu_tmpl = torch.empty((cap, 3), dtype=torch.int32)
+        cpu_tmpl[:, 0] = 0
+        cpu_tmpl[:, 1] = page_size
+        cpu_tmpl[:, 2] = torch.arange(cap, dtype=torch.int32) * page_size
+        buf = cpu_tmpl.to(device=device, non_blocking=True)
+        _SEG_COLS123_CACHE[key] = buf
+    return buf[:total_segs]
+
+
+def _run_compact_lens(
+    candidate_blocks: torch.Tensor, valid_lens: torch.Tensor, block_size: int
+) -> torch.Tensor:
+    if candidate_blocks.device.type == "npu":
+        kernel = _cached_compact_lens_kernel(int(candidate_blocks.shape[1]), block_size)
+        if kernel is not None:
+            compact_lens = torch.empty_like(valid_lens)
+            kernel(candidate_blocks, valid_lens, compact_lens)
+            return compact_lens
+    _, _, _, get_candidate_compact_lens, _ = _deepinfer_ops()
+    return get_candidate_compact_lens(candidate_blocks, valid_lens, block_size)
+
+
+def _run_restore_candidates_inplace(
+    compact_indices: torch.Tensor,
+    candidate_blocks: torch.Tensor,
+    block_size: int,
+) -> None:
+    if compact_indices.device.type == "npu":
+        kernel = _cached_restore_candidates_kernel(
+            int(compact_indices.shape[1]),
+            int(candidate_blocks.shape[1]),
+            block_size,
+        )
+        if kernel is not None:
+            dummy_offset = _get_dummy_i32(
+                compact_indices.device, int(compact_indices.shape[0])
+            )
+            kernel(compact_indices, candidate_blocks, dummy_offset)
+            return
+    _, _, _, _, restore_candidate_indices_inplace = _deepinfer_ops()
+    restore_candidate_indices_inplace(
+        compact_indices, candidate_blocks, block_size, output_idx_offset=None
+    )
+
+
 def _q_pair(indexer, q_packed: torch.Tensor, descale_q: torch.Tensor, rows: int):
     """View ``(q_packed uint8 [T, H, 64], descale_q uint8 [T, H, 2, 2])`` as ``(int8, int16)``."""
     packed_dim = indexer.index_head_dim // 2
@@ -100,8 +232,50 @@ def _prefill_kv(
     if cached is not None and int(cached[0].shape[0]) == total_k:
         return cached
 
-    fp4_index_fmt, load_paged_kv_cache, _, _, _ = _deepinfer_ops()
     kv_cache = pool.get_index_k_combined(layer_id)
+    device = load_segments.device
+    num_segs = int(load_segments.shape[0])
+    if (
+        device.type == "npu"
+        and num_segs > 0
+        and kv_cache.ndim == 4
+        and kv_cache.dtype == torch.uint8
+        and int(kv_cache.shape[3]) == 68
+    ):
+        num_blocks, block_size = int(kv_cache.shape[0]), int(kv_cache.shape[1])
+        mostly_full = total_k * 4 >= num_segs * block_size * 3
+        batch_sz = (
+            4
+            if (block_size in (32, 64) and total_k >= 16384 and mostly_full)
+            else 1
+        )
+        load_kernel = _cached_load_index_kv_kernel(block_size, batch_sz)
+        if load_kernel is not None:
+            k_fp4 = torch.empty((total_k, 64), dtype=torch.int8, device=device)
+            k_sf = torch.empty((total_k, 2), dtype=torch.int16, device=device)
+            block_data = kv_cache.view(num_blocks, block_size * 68)
+            cache_value = (
+                block_data[:, : block_size * 64]
+                .view(num_blocks, block_size, 64)
+                .view(torch.int8)
+            )
+            cache_sf = (
+                block_data[:, block_size * 64 :]
+                .view(num_blocks, block_size, 1)
+                .view(torch.int32)
+            )
+            load_kernel(
+                load_segments,
+                k_fp4,
+                k_sf.view(torch.int32).view(total_k),
+                cache_value,
+                cache_sf,
+            )
+            pair = (k_fp4, k_sf)
+            loaded_cache[cache_key] = pair
+            return pair
+
+    fp4_index_fmt, load_paged_kv_cache, _, _, _ = _deepinfer_ops()
     loaded = load_paged_kv_cache(
         kv_cache,
         load_segments,
@@ -113,11 +287,21 @@ def _prefill_kv(
     return pair
 
 
+def _extract_host_seq_list(val, bs: int) -> Optional[list[int]]:
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple)):
+        return [int(x) for x in val[:bs]] if len(val) >= bs else None
+    if isinstance(val, torch.Tensor) and val.device.type == "cpu":
+        return [int(x) for x in val[:bs].tolist()] if val.numel() >= bs else None
+    return None
+
+
 def _prefill_plan(
     backend, layer, pos: torch.Tensor, forward_batch, q_rows: int
-) -> Tuple[torch.Tensor, int, torch.Tensor, list[int], torch.Tensor, torch.Tensor]:
-    """Build ``(load_segments, total_k, request_starts, lens_per_request, compress_lens, ke)``."""
-    ratio = layer.compress_ratio
+) -> Tuple[torch.Tensor, int, torch.Tensor, list[int], torch.Tensor, torch.Tensor, bool]:
+    """Build ``(load_segments, total_k, request_starts, lens_per_request, compress_lens, ke, zero_ks)``."""
+    ratio = int(layer.compress_ratio)
     fm = backend.forward_metadata
     plans = getattr(forward_batch, "_dsv41_deepinfer_prefill_plans", None)
     if plans is None:
@@ -128,39 +312,46 @@ def _prefill_plan(
         return plans[plan_key]
 
     bs = int(forward_batch.batch_size)
-    seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
-    if seq_lens_cpu is None:
-        seq_lens_cpu = forward_batch.seq_lens[:bs]
-    if isinstance(seq_lens_cpu, torch.Tensor):
-        seq_lens_cpu = seq_lens_cpu[:bs].tolist()
-    else:
-        seq_lens_cpu = list(seq_lens_cpu[:bs])
-    lens_per_request = [int(s) // ratio for s in seq_lens_cpu]
-    total_k = sum(lens_per_request)
     device = pos.device
+    seq_lens_list = _extract_host_seq_list(
+        getattr(forward_batch, "seq_lens_cpu", None), bs
+    )
+    if seq_lens_list is None:
+        raw_seq = forward_batch.seq_lens[:bs]
+        if isinstance(raw_seq, torch.Tensor):
+            seq_lens_list = [int(x) for x in raw_seq.tolist()]
+        else:
+            seq_lens_list = [int(x) for x in raw_seq]
+
+    lens_per_request = [s // ratio for s in seq_lens_list]
+    total_k = sum(lens_per_request)
     if total_k == 0 or q_rows == 0:
+        z = _get_zero_i32(device, q_rows)
         plan = (
             torch.empty((0, 4), dtype=torch.int32, device=device),
             0,
-            torch.zeros(q_rows, dtype=torch.int32, device=device),
+            z,
             lens_per_request,
-            torch.zeros(q_rows, dtype=torch.int32, device=device),
-            torch.zeros(q_rows, dtype=torch.int32, device=device),
+            z,
+            z,
+            True,
         )
         plans[plan_key] = plan
         return plan
+
+    starts_cpu = [0] * bs
+    acc = 0
+    for i in range(bs):
+        starts_cpu[i] = acc
+        acc += lens_per_request[i]
 
     seg_cache = getattr(forward_batch, "_dsv41_deepinfer_load_segs", None)
     if seg_cache is None:
         seg_cache = {}
         forward_batch._dsv41_deepinfer_load_segs = seg_cache
     if ratio in seg_cache:
-        load_segments, starts_dev = seg_cache[ratio]
+        load_segments = seg_cache[ratio]
     else:
-        seq_lens_dev = forward_batch.seq_lens[:bs].to(device=device, dtype=torch.int64)
-        lens_dev = seq_lens_dev // ratio
-        starts_dev = torch.cumsum(lens_dev, 0) - lens_dev
-
         page_size = int(backend.token_to_kv_pool.get_index_k_page_size(layer.layer_id))
         index_page_table = getattr(fm, f"c{ratio}_index_page_table", None)
         if index_page_table is None:
@@ -171,53 +362,81 @@ def _prefill_plan(
         total_segs = sum(
             (length + page_size - 1) // page_size for length in lens_per_request
         )
+        load_segments = torch.empty((total_segs, 4), dtype=torch.int32, device=device)
         if bs == 1:
-            p = torch.arange(total_segs, dtype=torch.int32, device=device)
-            src_block_id = index_page_table[0, :total_segs].to(torch.int32)
-            src_begin = torch.zeros_like(p)
-            src_end = (int(lens_per_request[0]) - p * page_size).clamp(
-                min=0, max=page_size
-            )
-            dst_offset = p * page_size
-            load_segments = torch.stack(
-                (src_block_id, src_begin, src_end, dst_offset), dim=-1
-            ).contiguous()
+            tmpl = _get_seg_cols123_template(device, page_size, total_segs)
+            load_segments[:, 0].copy_(index_page_table[0, :total_segs])
+            load_segments[:, 1:].copy_(tmpl)
+            rem = total_k % page_size
+            if rem != 0:
+                load_segments[-1, 2] = rem
         else:
-            pages_per_req = (lens_dev + (page_size - 1)) // page_size
-            seg_starts = torch.cumsum(pages_per_req, 0) - pages_per_req
-            req_of_seg = torch.repeat_interleave(
-                torch.arange(bs, device=device, dtype=torch.int64),
-                pages_per_req,
-                output_size=total_segs,
+            req_idx_list: list[int] = []
+            page_idx_list: list[int] = []
+            cols123_list: list[list[int]] = []
+            for req_i, (length, dst_base) in enumerate(
+                zip(lens_per_request, starts_cpu)
+            ):
+                n_pages = (length + page_size - 1) // page_size
+                for p in range(n_pages):
+                    req_idx_list.append(req_i)
+                    page_idx_list.append(p)
+                    off = p * page_size
+                    cols123_list.append(
+                        [0, min(page_size, length - off), dst_base + off]
+                    )
+            idx_pair = torch.tensor(
+                [req_idx_list, page_idx_list], dtype=torch.int64
+            ).to(device=device, non_blocking=True)
+            cols123_dev = torch.tensor(cols123_list, dtype=torch.int32).to(
+                device=device, non_blocking=True
             )
-            local_page = (
-                torch.arange(total_segs, device=device, dtype=torch.int64)
-                - seg_starts[req_of_seg]
-            )
-            src_block_id = index_page_table[req_of_seg, local_page].to(torch.int32)
-            src_begin = torch.zeros(total_segs, dtype=torch.int32, device=device)
-            src_end = (
-                (lens_dev[req_of_seg] - local_page * page_size)
-                .clamp(min=0, max=page_size)
-                .to(torch.int32)
-            )
-            dst_offset = (starts_dev[req_of_seg] + local_page * page_size).to(
-                torch.int32
-            )
-            load_segments = torch.stack(
-                (src_block_id, src_begin, src_end, dst_offset), dim=-1
-            ).contiguous()
-        seg_cache[ratio] = (load_segments, starts_dev)
+            load_segments[:, 0].copy_(index_page_table[idx_pair[0], idx_pair[1]])
+            load_segments[:, 1:].copy_(cols123_dev)
+        seg_cache[ratio] = load_segments
 
-    cu = fm.actual_seq_lengths_q_pa
-    rows_per_request = cu[1 : 1 + bs] - cu[:bs]
-    request_starts = torch.repeat_interleave(
-        starts_dev.to(torch.int32),
-        rows_per_request.to(torch.int64),
-        output_size=q_rows,
+    pos_slice = pos.reshape(-1)[:q_rows]
+    pos_i32 = (
+        pos_slice if pos_slice.dtype == torch.int32 else pos_slice.to(torch.int32)
     )
-    compress_lens = ((pos.reshape(-1)[:q_rows] + 1) // ratio).to(torch.int32)
-    ke = request_starts + compress_lens
+    if ratio == 1:
+        compress_lens = pos_i32 + 1
+    elif ratio == 2:
+        compress_lens = (pos_i32 + 1) >> 1
+    else:
+        compress_lens = (pos_i32 + 1) // ratio
+    if not compress_lens.is_contiguous():
+        compress_lens = compress_lens.contiguous()
+
+    zero_ks = bs <= 1 or all(s == 0 for s in starts_cpu)
+    if zero_ks:
+        request_starts = _get_zero_i32(device, q_rows)
+        ke = compress_lens
+    else:
+        extend_list = _extract_host_seq_list(
+            getattr(forward_batch, "extend_seq_lens_cpu", None), bs
+        )
+        if extend_list is not None and sum(extend_list) == q_rows:
+            rs_cpu: list[int] = []
+            for s_val, cnt in zip(starts_cpu, extend_list):
+                if cnt > 0:
+                    rs_cpu.extend([s_val] * cnt)
+            request_starts = torch.tensor(rs_cpu, dtype=torch.int32).to(
+                device=device, non_blocking=True
+            )
+        else:
+            cu = fm.actual_seq_lengths_q_pa
+            rows_per_request = (cu[1 : 1 + bs] - cu[:bs]).to(torch.int64)
+            starts_dev = torch.tensor(starts_cpu, dtype=torch.int32).to(
+                device=device, non_blocking=True
+            )
+            request_starts = torch.repeat_interleave(
+                starts_dev,
+                rows_per_request,
+                output_size=q_rows,
+            )
+        ke = request_starts + compress_lens
+
     plan = (
         load_segments,
         total_k,
@@ -225,6 +444,7 @@ def _prefill_plan(
         lens_per_request,
         compress_lens,
         ke,
+        zero_ks,
     )
     plans[plan_key] = plan
     return plan
@@ -274,8 +494,34 @@ def _publish_candidates(
     topk_blocks: int,
     out: torch.Tensor,
 ) -> None:
-    _, _, candidate_block_max, _, _ = _deepinfer_ops()
-    block_scores, valid_blocks = candidate_block_max(p_sum, klen, block_size)
+    block_scores = None
+    valid_blocks = None
+    if p_sum.device.type == "npu":
+        num_rows, max_model_len = int(p_sum.shape[0]), int(p_sum.shape[1])
+        kernel = _cached_candidate_block_max_kernel(max_model_len, block_size)
+        if kernel is not None:
+            num_blocks = (max_model_len + block_size - 1) // block_size
+            score_row_items = _TOPK_ROW_ALIGNMENT_BYTES // p_sum.element_size()
+            score_stride = (
+                (num_blocks + score_row_items - 1)
+                // score_row_items
+                * score_row_items
+            )
+            score_storage = torch.empty(
+                (num_rows, score_stride),
+                dtype=torch.bfloat16,
+                device=p_sum.device,
+            )
+            valid_blocks_size = (num_rows + 3) // 4 * 4
+            valid_full = torch.empty(
+                (valid_blocks_size,), dtype=klen.dtype, device=klen.device
+            )
+            kernel(p_sum, klen, score_storage[:, :num_blocks], valid_full)
+            block_scores = score_storage
+            valid_blocks = valid_full[:num_rows]
+    if block_scores is None:
+        _, _, candidate_block_max, _, _ = _deepinfer_ops()
+        block_scores, valid_blocks = candidate_block_max(p_sum, klen, block_size)
     _topk()(
         block_scores,
         topk_blocks,
@@ -353,6 +599,7 @@ def prefill_topk(
         lens_per_request,
         compress_lens,
         ke,
+        zero_ks,
     ) = _prefill_plan(backend, layer, pos, forward_batch, rows)
     if total_k == 0:
         empty = torch.full((rows, topk), -1, dtype=torch.int32, device=q_fp4.device)
@@ -364,9 +611,6 @@ def prefill_topk(
     kv = (k_fp4, k_sf)
     dg = _dg()
     topk_fn = _topk()
-    _, _, _, get_candidate_compact_lens, restore_candidate_indices_inplace = (
-        _deepinfer_ops()
-    )
 
     published = None
     if cfg is not None:
@@ -417,8 +661,11 @@ def prefill_topk(
             if schedule is None:
                 ks = request_starts[chunk]
                 ke_chunk = ke[chunk]
-                base = torch.div(ks, block_size, rounding_mode="floor")
-                absolute = block_ids[chunk] + base.unsqueeze(1)
+                if zero_ks:
+                    absolute = block_ids[chunk]
+                else:
+                    base = torch.div(ks, block_size, rounding_mode="floor")
+                    absolute = block_ids[chunk] + base.unsqueeze(1)
                 schedule = dg.get_sparse_mqa_logits_metadata(
                     ks,
                     ke_chunk,
@@ -458,15 +705,15 @@ def prefill_topk(
             return_value=False,
         )
         if block_ids is not None:
-            restore_candidate_indices_inplace(
-                out[chunk], block_ids[chunk], block_size, output_idx_offset=None
+            _run_restore_candidates_inplace(
+                out[chunk], block_ids[chunk], block_size
             )
         del p_sum
 
     if published is not None:
         published = (
             published[0],
-            get_candidate_compact_lens(published[0], compress_lens, block_size),
+            _run_compact_lens(published[0], compress_lens, block_size),
         )
     return out, published
 
@@ -528,9 +775,6 @@ def decode_topk(
 
     dg = _dg()
     topk_fn = _topk()
-    _, _, _, get_candidate_compact_lens, restore_candidate_indices_inplace = (
-        _deepinfer_ops()
-    )
 
     cfg = _candidate_cfg(indexer)
     out_blocks = None
@@ -620,14 +864,12 @@ def decode_topk(
         return_value=False,
     )[1]
     if block_ids is not None:
-        restore_candidate_indices_inplace(
-            topk_index, block_ids, block_size, output_idx_offset=None
-        )
+        _run_restore_candidates_inplace(topk_index, block_ids, block_size)
     del p_sum
     published = None
     if out_blocks is not None:
         published = (
             out_blocks,
-            get_candidate_compact_lens(out_blocks, klen_rows, cfg[1]),
+            _run_compact_lens(out_blocks, klen_rows, cfg[1]),
         )
     return topk_index, published

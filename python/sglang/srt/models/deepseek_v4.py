@@ -3093,6 +3093,7 @@ class MQALayer(MqaAttentionBase):
                         getattr(self.kv_norm, "eps", self.eps),
                     ),
                     freqs_cis=self.freqs_cis,
+                    rotary_emb=getattr(self, "rotary_emb", None),
                     positions=positions,
                     nope_dim=self.qk_nope_head_dim,
                     rope_dim=self.qk_rope_head_dim,

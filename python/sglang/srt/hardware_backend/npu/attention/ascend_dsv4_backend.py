@@ -7443,6 +7443,19 @@ class DeepseekV4AscendAttnBackend(
                 forward_batch.req_pool_indices, forward_batch.positions
             )
             return ring_row_loc(req, positions, ring)
+        if metadata is not None and not forward_batch.forward_mode.is_idle():
+            eager_cached = getattr(metadata, "_eager_swa_out_cache_loc", None)
+            if (
+                eager_cached is not None
+                and eager_cached[0] is out_cache_loc
+                and eager_cached[1].shape[0] == out_cache_loc.shape[0]
+            ):
+                return eager_cached[1]
+            swa_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                out_cache_loc
+            ).to(torch.int64)
+            metadata._eager_swa_out_cache_loc = (out_cache_loc, swa_loc)
+            return swa_loc
         return self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc).to(
             torch.int64
         )
