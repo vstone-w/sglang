@@ -2457,7 +2457,11 @@ class LowRatioCompressAscendBackendMixin:
             # the logical positions into draft-ring rows here. The generic
             # fallback below would emit absolute positions, which address
             # request 0's ring segment instead of the owning request.
-            return self._dsv41_draft_ring_window_indices(forward_batch)
+            indices, lengths = self._dsv41_draft_ring_window_indices(forward_batch)
+            # Already ring rows: the metadata pass must not map them through the
+            # request page table a second time.
+            fm.dsv41_win_indices_physical = True
+            return indices, lengths
         if indices is None or indices.shape[0] != t:
             indices = torch.empty(
                 (t, 1, topk), dtype=torch.int32, device=positions.device
@@ -2608,7 +2612,33 @@ class LowRatioCompressAscendBackendMixin:
                     metadata = buf
                 out[key] = metadata
             return out
-        self._dsv41_window_indices(forward_batch)
+        indices, lengths = self._dsv41_window_indices(forward_batch)
+        if getattr(fm, "request_window_layout", None) is None and not getattr(
+            fm, "dsv41_win_indices_physical", False
+        ):
+            # Without replay the window lives in allocator-owned SWA slots.
+            # FlashMLA takes physical indices, including during graph replay.
+            cu_q = fm.actual_seq_lengths_q_pa
+            row = torch.arange(indices.shape[0], device=indices.device)
+            req = torch.bucketize(row, cu_q[1:], right=True)
+            live = req < forward_batch.batch_size
+            logical = indices[:, 0, :].long()
+            if forward_batch.batch_size:
+                req_slot = forward_batch.req_pool_indices[
+                    req.clamp_max(forward_batch.batch_size - 1)
+                ]
+                valid = live[:, None] & (logical >= 0)
+                full = self.req_to_token[
+                    req_slot.long()[:, None], torch.where(valid, logical, 0)
+                ]
+                physical = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                    torch.where(valid, full, 0).long()
+                )
+                indices[:, 0, :].copy_(torch.where(valid, physical, -1))
+                lengths.masked_fill_(~live[:, None], 0)
+            else:
+                indices.fill_(-1)
+                lengths.zero_()
         for ratio in self._dsv41_low_ratios():
             self._dsv41_cmp_topk_length(forward_batch, ratio)
         return {}
@@ -2635,6 +2665,14 @@ class LowRatioCompressAscendBackendMixin:
             layout = getattr(self.forward_metadata, "request_window_layout", None)
             if layout is not None:
                 return int(layout.pos.numel())
+            # A5 FlashMLA has no request window to size the query extent: the
+            # packed row count the attention metadata published is the live
+            # prefix (FlashMLA is the only A5 attention path in this tree).
+            q_pa_cpu = getattr(
+                self.forward_metadata, "actual_seq_lengths_q_pa_cpu", None
+            )
+            if q_pa_cpu is not None and q_pa_cpu.numel():
+                return int(q_pa_cpu[-1])
         return None
 
     def _dsv41_a3_kv_lengths(self, forward_batch, *, metadata=None):
@@ -2770,8 +2808,8 @@ class LowRatioCompressAscendBackendMixin:
     ) -> torch.Tensor:
         """A5 decode/verify attention through FlashMLA's paged decode API.
 
-        The window side reads the staged request-window buffer (already
-        physical workspace row indices); the compressed side reads the pool
+        The window side reads physical SWA slots or staged request-window
+        rows, as resolved by the metadata pass; the compressed side reads the pool
         through QLI's in-place physicalized indices. Both sides carry one
         real length per query row.
         """
@@ -2836,7 +2874,9 @@ class LowRatioCompressAscendBackendMixin:
         window section, -1 holes kept). One gathered buffer is shared by the
         whole share-KV segment: only the window section is rewritten per
         layer, the compressed section and the combined index are built once
-        per source. The gather is eager-only (data-dependent shapes).
+        per source. Without a request window the SWA section instead gathers
+        the referenced physical rows and remaps their indices into that
+        compact buffer. The gather is eager-only (data-dependent shapes).
         """
         from sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter import (
             dedup_slots,
@@ -2853,14 +2893,50 @@ class LowRatioCompressAscendBackendMixin:
         attention_q = q if query_tokens is None else q[:query_tokens]
         t = int(attention_q.shape[0])
         layout = getattr(fm, "request_window_layout", None)
-        if layout is None:
-            raise RuntimeError(
-                "DeepSeek-V4.1 A5 FlashMLA prefill requires the request-window "
-                "layout; it is built by the eager metadata pass."
-            )
-        win_size = int(layout.size)
         win_cache = pool.get_swa_buffer(layer.layer_id).view(torch.uint8)
         page = int(win_cache.shape[1])
+        win_index = fm.dsv41_win_sparse_indices[:t]
+        if layout is None:
+            # All layers in this forward share the window addresses, but each
+            # layer must load its own KV values. Cache only the gather plan.
+            plan = getattr(fm, "dsv41_paged_swa_plan", None)
+            if plan is None:
+                slots, inverse = torch.unique(
+                    win_index.clamp_min(0), sorted=True, return_inverse=True
+                )
+                # torch returns the inverse flat before 2.1 and input-shaped
+                # after; reshape so both lowerings agree.
+                inverse = inverse.reshape(win_index.shape)
+                win_segments = segments_from_sorted(slots, page)
+                win_index = torch.where(win_index >= 0, inverse.int(), -1)
+                plan = (slots.numel(), win_segments, win_index)
+                fm.dsv41_paged_swa_plan = plan
+            win_size, win_segments, win_index = plan
+        else:
+            win_size = int(layout.size)
+            # Within-block row ranges: the load kernel's contract is
+            # [block, begin, end, dst] with begin/end block-local (the JIT kernel
+            # assumes src_end <= block_size and dst_offset + end - begin <=
+            # total_k). A global end here overruns the last partial page whenever
+            # the window spans pages (win_size=133 -> block 1 gets src_end=133 on
+            # a 128-row block), and the kernel then writes past the gather buffer
+            # -- the zero-cascade stomps. Keep end block-local.
+            win_pages = -(-win_size // page)
+            win_arange = torch.arange(
+                win_pages, dtype=torch.int64, device=q.device
+            ).unsqueeze(1)
+            win_segments = torch.cat(
+                (
+                    win_arange,
+                    torch.zeros_like(win_arange),
+                    torch.minimum(
+                        torch.full_like(win_arange, page),
+                        torch.full_like(win_arange, win_size) - win_arange * page,
+                    ),
+                    win_arange * page,
+                ),
+                dim=1,
+            ).to(torch.int32).contiguous()
         cmp_gather = None
         cmp_remapped = None
         cmp_size = 0
@@ -2917,41 +2993,12 @@ class LowRatioCompressAscendBackendMixin:
             dtype=torch.bfloat16,
             device=attention_q.device,
         )
-        # Window section: the whole staged [0, size) prefix, one segment per
-        # page (the last page is partial).
-        win_pages = -(-win_size // page)
-        win_arange = torch.arange(
-            win_pages, dtype=torch.int64, device=kv.device
-        ).unsqueeze(1)
-        # Within-block row ranges: the load kernel's contract is
-        # [block, begin, end, dst] with begin/end block-local (the JIT kernel
-        # assumes src_end <= block_size and dst_offset + end - begin <=
-        # total_k). A global end here overruns the last partial page whenever
-        # the window spans pages (win_size=133 -> block 1 gets src_end=133 on
-        # a 128-row block), and the kernel then writes past the gather buffer
-        # -- the zero-cascade stomps. Keep end block-local.
-        win_end = (
-            torch.minimum(
-                (win_arange + 1) * page,
-                torch.full_like(win_arange, win_size),
+        if win_size:
+            load_paged_kv_cache(
+                win_cache, win_segments, win_size, out=kv[:win_size].view(win_size, -1)
             )
-            - win_arange * page
-        )
-        win_segments = torch.cat(
-            (
-                win_arange,
-                torch.zeros_like(win_arange),
-                win_end,
-                win_arange * page,
-            ),
-            dim=1,
-        ).to(torch.int32).contiguous()
-        load_paged_kv_cache(
-            win_cache, win_segments, win_size, out=kv[:win_size].view(win_size, -1)
-        )
         if cmp_size:
             kv[win_size:].copy_(cmp_gather)
-        win_index = fm.dsv41_win_sparse_indices[:t]
         if cmp_size:
             cmp_index = torch.where(
                 cmp_remapped[:t] >= 0,
