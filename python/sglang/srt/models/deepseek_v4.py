@@ -2018,6 +2018,16 @@ class MQALayer(MqaAttentionBase):
             or forward_batch.forward_mode.is_target_verify()
         )
 
+    def setup_dsv41_npu_compress_proj(self) -> None:
+        """Prepare fused BF16 [wgate, wkv, scaled_weights_proj] weights for Ascend 950."""
+        if not _is_npu or not self.is_dsv41:
+            return
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
+            ensure_layer_fused_compress_proj,
+        )
+
+        ensure_layer_fused_compress_proj(self)
+
     def _forward_prepare_v41f_qkv_lora(
         self,
         x: torch.Tensor,
@@ -3017,48 +3027,81 @@ class MQALayer(MqaAttentionBase):
             q_lora = self.q_norm(q_lora)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
-            # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
-            # False) does not -- its only q norm is the q_lora one above.
-            if self.q_head_norm:
-                q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
-
             if qkv_a is not None:
                 kv = qkv_a[..., self.q_lora_rank :]
             else:
                 kv, _ = self.wkv(x)
-            kv = self.kv_norm(kv)
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
+                is_dsv41_eager_prefill,
+                prefill_fused_q_swa_kv,
+            )
 
-            cos4, sin4 = self._get_npu_rope_position_cache(
-                forward_batch, positions, q.dtype, inverse=False
-            )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                q,
-                kv.unsqueeze(1),
-                cos4,
-                sin4,
-                qk_nope_dim=self.qk_nope_head_dim,
-            )
-            kv_for_cache = kv
-            if use_cp:
-                kv_for_cache = cp_gather_full_sequence_states(
-                    kv.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
-                )
-            if in_replay_tail_graph():
-                if self.is_dsv41 and not unified:
-                    tail_attention = _NPUTailAttentionInputs(kv_for_cache, q_lora)
-                else:
-                    bcg_tail_npu_kv_store(self.layer_id, kv_for_cache)
-            else:
-                attn_backend.store_cache(
+            if (
+                self.is_dsv41
+                and not use_cp
+                and not in_replay_tail_graph()
+                and is_dsv41_eager_prefill(forward_batch, q.device)
+                and positions.numel() == q.shape[0]
+            ):
+                q = prefill_fused_q_swa_kv(
+                    q=q,
+                    kv=kv,
+                    q_norm_weight=self.q_rms_norm_ones if self.q_head_norm else None,
+                    q_eps=self.eps,
+                    kv_norm_weight=self.kv_norm.weight,
+                    kv_eps=getattr(
+                        self.kv_norm,
+                        "variance_epsilon",
+                        getattr(self.kv_norm, "eps", self.eps),
+                    ),
+                    freqs_cis=self.freqs_cis,
+                    positions=positions,
+                    nope_dim=self.qk_nope_head_dim,
+                    rope_dim=self.qk_rope_head_dim,
+                    q_out=q_out,
+                    attn_backend=attn_backend,
                     layer_id=self.layer_id,
-                    swa_k=kv_for_cache,
                     forward_batch=forward_batch,
                 )
-            kv = None
-            if q_out is not None:
-                q_out.copy_(q)
+                kv = None
+            else:
+                # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
+                # False) does not -- its only q norm is the q_lora one above.
+                if self.q_head_norm:
+                    q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+                kv = self.kv_norm(kv)
+
+                cos4, sin4 = self._get_npu_rope_position_cache(
+                    forward_batch, positions, q.dtype, inverse=False
+                )
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    q,
+                    kv.unsqueeze(1),
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
+                kv_for_cache = kv
+                if use_cp:
+                    kv_for_cache = cp_gather_full_sequence_states(
+                        kv.contiguous(),
+                        forward_batch,
+                        torch.cuda.current_stream(),
+                    )
+                if in_replay_tail_graph():
+                    if self.is_dsv41 and not unified:
+                        tail_attention = _NPUTailAttentionInputs(kv_for_cache, q_lora)
+                    else:
+                        bcg_tail_npu_kv_store(self.layer_id, kv_for_cache)
+                else:
+                    attn_backend.store_cache(
+                        layer_id=self.layer_id,
+                        swa_k=kv_for_cache,
+                        forward_batch=forward_batch,
+                    )
+                kv = None
+                if q_out is not None:
+                    q_out.copy_(q)
         else:
             q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
             if _is_hip:
@@ -6273,6 +6316,7 @@ class DeepseekV4ForCausalLM(
                 module.setup_mega_attention()
                 module.setup_v41f_wv_o_proj()
                 module.setup_v41f_qkv_lora()
+                module.setup_dsv41_npu_compress_proj()
 
         if is_nextn:
             return

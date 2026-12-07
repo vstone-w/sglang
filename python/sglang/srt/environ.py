@@ -2274,6 +2274,11 @@ class Envs:
     # FlashMLA prefill/decode kernels. Pure-prefill deployments set this to
     # keep the pre-cutover operator and skip the request-window contract.
     SGLANG_NPU_DSV41_MQSMLA = EnvBool(False)
+    # DeepSeek-V4.1 NPU index-K: allocate one combined [pages, page_size, 1, 68]
+    # buffer (block-wide [S*64 data][S*4 scale]) written by
+    # indexer_prologue_k_dsl(storage_mode=1), and score index layers with
+    # DeepInfer's DeepGEMM mqa_logits + TileLang load_paged_kv_cache / candidate ops.
+    SGLANG_OPT_USE_DEEPINFER_INDEX_K = EnvBool(True)
     # DeepSeek-V4.1 bounded-replay tail: the tail runs no compressor (the source
     # layer's compressed KV / index K is written before the tail starts), so the
     # ratio row compaction that only feeds the compress kernels is dead work.

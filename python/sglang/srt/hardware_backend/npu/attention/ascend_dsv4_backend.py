@@ -1634,13 +1634,31 @@ class LowRatioCompressAscendBackendMixin:
             positions = positions[:query_tokens]
         pos = positions
         latent = None
+        index_weights = None
+        need_latent = bool(
+            run_indexer and layer.indexer is not None and layer.indexer.owns_k
+        )
         if run_compressor and layer.compressor is not None:
-            latent = self._low_ratio_compress(layer, x, pos, forward_batch)
+            latent, index_weights = self._low_ratio_compress_with_optional_index_weights(
+                layer,
+                x,
+                pos,
+                forward_batch,
+                need_latent=need_latent,
+                compute_index_weights=bool(run_indexer and layer.indexer is not None),
+            )
         if run_indexer and layer.indexer is not None:
             # latent may be None here: the index step checks it (a tail layer
             # whose compressor was skipped only scores against the stored K).
             self._low_ratio_index_topk(
-                layer, latent, x, q_lora, pos, forward_batch, index_q_b=index_q_b
+                layer,
+                latent,
+                x,
+                q_lora,
+                pos,
+                forward_batch,
+                index_q_b=index_q_b,
+                index_weights=index_weights,
             )
 
     def _forward_low_ratio_sources_cp(
@@ -1675,14 +1693,20 @@ class LowRatioCompressAscendBackendMixin:
                     x_global = F.pad(
                         x_global, (0, 0, 0, target_rows - x_global.shape[0])
                     )
+                need_cp_latent = bool(
+                    run_indexer and layer.indexer is not None and layer.indexer.owns_k
+                )
                 latent = self._low_ratio_compress(
                     layer,
                     x_global[:target_rows],
                     forward_batch.positions,
                     forward_batch,
+                    need_latent=need_cp_latent,
                 )
-                if run_indexer and layer.indexer is not None and layer.indexer.owns_k:
-                    self._dsv41_index_k_store(layer, latent)
+                if need_cp_latent:
+                    self._dsv41_index_k_store(
+                        layer, latent, forward_batch=forward_batch
+                    )
         elif run_indexer and layer.indexer is not None and layer.indexer.owns_k:
             raise RuntimeError("DeepSeek-V4.1 CP index K requires its compressor")
 
@@ -1713,65 +1737,170 @@ class LowRatioCompressAscendBackendMixin:
             x = x[:query_tokens]
             positions = positions[:query_tokens]
         if x.shape[0] > 0:
-            latent = self._low_ratio_compress(layer, x, positions, forward_batch)
-            if layer.indexer is not None and layer.indexer.owns_k:
-                self._dsv41_index_k_store(layer, latent)
+            need_tail_latent = bool(
+                layer.indexer is not None and layer.indexer.owns_k
+            )
+            latent = self._low_ratio_compress(
+                layer, x, positions, forward_batch, need_latent=need_tail_latent
+            )
+            if need_tail_latent:
+                self._dsv41_index_k_store(layer, latent, forward_batch=forward_batch)
         self.tail_source_kv_layer_id = layer.layer_id
 
-    def _low_ratio_compress(self, layer, x, pos, forward_batch):
+    def _dsv41_compute_index_weights(
+        self, layer, x: torch.Tensor, forward_batch=None
+    ) -> torch.Tensor:
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
+            is_dsv41_eager_prefill,
+            prefill_compute_index_weights,
+        )
+
+        if is_dsv41_eager_prefill(forward_batch, x.device):
+            w = prefill_compute_index_weights(layer, x)
+            if w is not None:
+                return w
+        indexer = layer.indexer
+        return indexer.head_weights(x).view(-1, indexer.n_heads)
+
+    def _low_ratio_compress_with_optional_index_weights(
+        self,
+        layer,
+        x,
+        pos,
+        forward_batch,
+        *,
+        need_latent: bool = True,
+        compute_index_weights: bool = False,
+    ):
+        """Run ratio-1/2 compression and optionally fuse ``indexer.weights_proj``."""
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
+            is_dsv41_eager_prefill,
+            prefill_compress_and_project,
+        )
+
+        kv = None
+        index_weights = None
+        if is_dsv41_eager_prefill(forward_batch, x.device):
+            kv, index_weights = prefill_compress_and_project(
+                layer=layer,
+                x=x,
+                fm=self.forward_metadata,
+                pool=self.token_to_kv_pool,
+                forward_batch=forward_batch,
+                compute_index_weights=compute_index_weights,
+            )
+
+        latent = self._low_ratio_compress_epilogue(
+            layer,
+            x,
+            kv=kv,
+            need_latent=need_latent,
+            forward_batch=forward_batch,
+        )
+        return latent, index_weights
+
+    def _low_ratio_compress(
+        self,
+        layer,
+        x,
+        pos,
+        forward_batch,
+        *,
+        need_latent: bool = True,
+    ):
         """Project, normalize and RoPE one ratio-1/2 compressed latent, then
         write it into the ratio's compressed pool. Returns the pre-RoPE latent
-        for the index step.
+        for the index step when ``need_latent`` is True.
         """
+        latent, _ = self._low_ratio_compress_with_optional_index_weights(
+            layer,
+            x,
+            pos,
+            forward_batch,
+            need_latent=need_latent,
+            compute_index_weights=False,
+        )
+        return latent
+
+    def _low_ratio_compress_epilogue(
+        self,
+        layer,
+        x,
+        *,
+        kv: Optional[torch.Tensor] = None,
+        need_latent: bool = True,
+        forward_batch=None,
+    ):
         ratio = layer.compress_ratio
         compressor = layer.compressor
         fm = self.forward_metadata
-        if ratio == 1:
-            # No gate and no pairing for ratio 1.
-            kv, _ = compressor.project(x)
-        else:
-            # NPU needs the two separate projections below; fail here rather
-            # than with an AttributeError deep inside the forward.
-            assert not compressor.use_fused_gate, (
-                "DeepSeek-V4.1 ratio-2 compression on NPU needs the unfused "
-                "compressor (separate wkv/wgate), but the module has wkv_gate."
-            )
-            pool = self.token_to_kv_pool
-            # arch35 cache_mode=2 (CYCLE): one request bank per row, the in-bank
-            # offset comes from start_pos. Second arg False: the attention
-            # state pool, never the nested c4-indexer one.
-            state_pool = pool._get_state_pool(layer.layer_id, False)
-            compress = (
-                _ds41_ops().compressor if is_npu_arch35() else _dsv41_a3_compressor
-            )
-            kv = compress(
-                x=x.view(-1, x.shape[-1]),
-                wkv=compressor.wkv.weight,
-                wgate=compressor.wgate.weight,
-                seqused=fm.seqused,
-                start_pos=fm.start_pos,
-                cmp_ratio=ratio,
-                cu_seqlens=fm.actual_seq_lengths_q_pa,
-                state_cache=state_pool.state_cache_3d,
-                state_block_table=fm.dsv4_cycle_state_block_table,
-            )
-        out_dim = kv.shape[-1]
-        kv = torch_npu.npu_rms_norm(kv, compressor.norm.weight, compressor.norm.eps)[0]
-        latent = kv.clone()
+        if kv is None:
+            if ratio == 1:
+                # No gate and no pairing for ratio 1.
+                kv, _ = compressor.project(x)
+            else:
+                assert not compressor.use_fused_gate, (
+                    "DeepSeek-V4.1 ratio-2 compression on NPU needs the unfused "
+                    "compressor (separate wkv/wgate), but the module has wkv_gate."
+                )
+                pool = self.token_to_kv_pool
+                state_pool = pool._get_state_pool(layer.layer_id, False)
+                compress = (
+                    _ds41_ops().compressor if is_npu_arch35() else _dsv41_a3_compressor
+                )
+                kv = compress(
+                    x=x.view(-1, x.shape[-1]),
+                    wkv=compressor.wkv.weight,
+                    wgate=compressor.wgate.weight,
+                    seqused=fm.seqused,
+                    start_pos=fm.start_pos,
+                    cmp_ratio=ratio,
+                    cu_seqlens=fm.actual_seq_lengths_q_pa,
+                    state_cache=state_pool.state_cache_3d,
+                    state_block_table=fm.dsv4_cycle_state_block_table,
+                )
 
+        slot = getattr(fm, f"c{ratio}_loc", None)
+        if slot is None:
+            raise RuntimeError(
+                f"DeepSeek-V4.1 ratio {ratio} has no c-pool slot metadata: "
+                "the compress-loc builder has not been run for this mode yet."
+            )
+        pos_cmp = getattr(fm, f"positions_cmp_padding_c{ratio}")
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
+            is_dsv41_eager_prefill,
+            prefill_fused_compress_epilogue,
+        )
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
-        # DeepseekV41Compressor carries no freqs_cis; the layer's table (built
-        # with compress_rope_theta + YaRN) ropes the latents and the indexer K/Q.
         freqs_cis = layer.freqs_cis
-        table = Dsv4NpuRoPE.for_freqs(freqs_cis, getattr(layer, "rotary_emb", None))
         rope_dim = freqs_cis.shape[-1] * 2
+        if (
+            is_dsv41_eager_prefill(forward_batch, kv.device)
+            and pos_cmp.numel() == kv.shape[0]
+            and slot.numel() == kv.shape[0]
+        ):
+            return prefill_fused_compress_epilogue(
+                pool=self.token_to_kv_pool,
+                layer_id=layer.layer_id,
+                slot=slot,
+                kv=kv,
+                norm_weight=compressor.norm.weight,
+                eps=compressor.norm.eps,
+                freqs_cis=freqs_cis,
+                positions=pos_cmp,
+                rope_dim=rope_dim,
+                need_latent=need_latent,
+            )
+
+        table = Dsv4NpuRoPE.for_freqs(freqs_cis, getattr(layer, "rotary_emb", None))
+        out_dim = kv.shape[-1]
+        kv = torch_npu.npu_rms_norm(kv, compressor.norm.weight, compressor.norm.eps)[0]
+        latent = kv.clone() if need_latent else None
         cos, sin = table.get_cos_sin(
-            getattr(fm, f"positions_cmp_padding_c{ratio}"),
+            pos_cmp,
             kv.dtype,
             view_4d=True,
-            # the fp32 table is built at model init; never build one inside
-            # a captured decode graph.
             allow_build=False,
             cache_dtype=torch.float32,
         )
@@ -1782,13 +1911,6 @@ class LowRatioCompressAscendBackendMixin:
             sin,
             qk_nope_dim=out_dim - rope_dim,
         )
-
-        slot = getattr(fm, f"c{ratio}_loc", None)
-        if slot is None:
-            raise RuntimeError(
-                f"DeepSeek-V4.1 ratio {ratio} has no c-pool slot metadata: "
-                "the compress-loc builder has not been run for this mode yet."
-            )
         self.token_to_kv_pool.set_compress_buffer(layer.layer_id, slot, kv, None, False)
         return latent
 
@@ -1804,32 +1926,77 @@ class LowRatioCompressAscendBackendMixin:
         rows_per_request=None,
         store_index_k: bool = True,
         index_q_b=None,
+        index_weights=None,
     ) -> None:
-        """Store the indexer K from ``latent`` and score it with QLI.
-
-        Anchors: DeepseekV4AttnBackend._low_ratio_index_topk for the role
-        dispatch; the vendor reference ``indexer.py`` for the NPU operator ABI.
-        """
+        """Store the indexer K from ``latent`` and score it with QLI / DeepInfer."""
         indexer = layer.indexer
         ratio = layer.compress_ratio
         fm = self.forward_metadata
         if indexer.owns_k and store_index_k:
-            self._dsv41_index_k_store(layer, latent)
-        if indexer.is_candidate_source:
-            # Level one: the plain top-k this layer attends with, plus the
-            # block candidates later indexer layers rescore inside.
-            topk, blocks = self._dsv41_index_full_topk(
-                layer, x, q_lora, pos, forward_batch, candidate=True,
+            self._dsv41_index_k_store(layer, latent, forward_batch=forward_batch)
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+            use_deepinfer_index_k,
+        )
+
+        q_dev = index_q_b.device if index_q_b is not None else q_lora.device
+        if use_deepinfer_index_k(q_dev):
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_deepinfer_indexer import (
+                decode_topk,
+                prefill_topk,
+            )
+
+            mode = getattr(forward_batch, "forward_mode", None)
+            is_prefill = (
+                mode is not None
+                and mode.is_extend()
+                and not mode.is_target_verify()
+            )
+            topk_fn = prefill_topk if is_prefill else decode_topk
+            topk, blocks = topk_fn(
+                self,
+                layer,
+                x,
+                q_lora,
+                pos,
+                forward_batch,
+                candidate=indexer.is_candidate_source,
+                use_candidates=indexer.uses_candidates,
                 index_q_b=index_q_b,
+                index_weights=index_weights,
+            )
+            if blocks is not None:
+                fm.dsv41_candidate_blocks = blocks
+        elif indexer.is_candidate_source:
+            topk, blocks = self._dsv41_index_full_topk(
+                layer,
+                x,
+                q_lora,
+                pos,
+                forward_batch,
+                candidate=True,
+                index_q_b=index_q_b,
+                index_weights=index_weights,
             )
             fm.dsv41_candidate_blocks = blocks
         elif indexer.uses_candidates:
             topk = self._dsv41_index_qsli_topk(
-                layer, x, q_lora, pos, forward_batch, index_q_b=index_q_b
+                layer,
+                x,
+                q_lora,
+                pos,
+                forward_batch,
+                index_q_b=index_q_b,
+                index_weights=index_weights,
             )
         else:
             topk, _ = self._dsv41_index_full_topk(
-                layer, x, q_lora, pos, forward_batch, index_q_b=index_q_b
+                layer,
+                x,
+                q_lora,
+                pos,
+                forward_batch,
+                index_q_b=index_q_b,
+                index_weights=index_weights,
             )
         if self.use_dsv41_flashmla:
             # FlashMLA consumes physical pool slots: rewrite in place right
@@ -1907,7 +2074,7 @@ class LowRatioCompressAscendBackendMixin:
             idx = topk.view(t, 1, width)
         convert_kv_index(idx, int(self.page_size) // ratio, lengths, tables)
 
-    def _dsv41_index_k_store(self, layer, latent) -> None:
+    def _dsv41_index_k_store(self, layer, latent, *, forward_batch=None) -> None:
         """Project, norm, RoPE and quantize the index K into the split index
         pool shared by QLI and QSLI.
         """
@@ -1939,6 +2106,30 @@ class LowRatioCompressAscendBackendMixin:
                 f"DeepSeek-V4.1 index K for layer {layer.layer_id} has no "
                 f"positions_cmp_padding_c{ratio} metadata."
             )
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
+            is_dsv41_eager_prefill,
+            prefill_fused_index_k_store,
+        )
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+            use_deepinfer_index_k,
+        )
+
+        if (
+            is_dsv41_eager_prefill(forward_batch, latent.device)
+            and use_deepinfer_index_k(latent.device)
+            and hasattr(pool, "get_index_k_combined")
+            and cache_index.numel() == latent.shape[0]
+            and positions.numel() == latent.shape[0]
+        ):
+            prefill_fused_index_k_store(
+                pool=pool,
+                layer=layer,
+                latent=latent,
+                cache_index=cache_index,
+                positions=positions,
+            )
+            return
+
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
         # indexer_prologue_k wants flat FP32 [T, Dr] RoPE tensors, unlike
@@ -1966,9 +2157,10 @@ class LowRatioCompressAscendBackendMixin:
             pool.set_compress_buffer(layer.layer_id, cache_index, index_k, None, True)
             return
         ds41 = _ds41_ops()
+
         # Keep the NZ cast inside the traced region: hoisting it into a cached
         # attribute makes aclgraph clone an NZ graph input back to ND.
-        ds41.indexer_prologue_k_dsl(
+        prologue_kwargs = dict(
             latent=latent.reshape(-1, latent.shape[-1]),
             wk=torch_npu.npu_format_cast(
                 indexer.wk.weight, torch_npu.Format.FRACTAL_NZ
@@ -1978,33 +2170,69 @@ class LowRatioCompressAscendBackendMixin:
             rope_cos=cos,
             cache_index=cache_index.to(torch.int64),
             norm_eps=indexer.k_norm.eps,
+        )
+        if use_deepinfer_index_k(latent.device) and hasattr(
+            pool, "get_index_k_combined_block"
+        ):
+            ds41.indexer_prologue_k_dsl(
+                **prologue_kwargs,
+                k_cache=pool.get_index_k_combined_block(layer.layer_id),
+                k_scale_cache=None,
+                storage_mode=1,
+                combined_block_size=pool.get_index_k_page_size(layer.layer_id),
+            )
+            return
+        ds41.indexer_prologue_k_dsl(
+            **prologue_kwargs,
             k_cache=pool.get_index_k(layer.layer_id),
             k_scale_cache=pool.get_index_scale(layer.layer_id),
             storage_mode=0,
         )
 
     def _dsv41_index_q(
-        self, layer, x, q_lora, pos, index_q_b=None, forward_batch=None
+        self,
+        layer,
+        x,
+        q_lora,
+        pos,
+        index_q_b=None,
+        forward_batch=None,
+        index_weights=None,
     ):
         """Packed MXFP4 Q, its E8M0 scales and the head weights, for both
-        indexers (QLI and QSLI share the same Q side).
+        indexers (QLI/QSLI and DeepInfer MQA logits share the same Q side).
         """
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
+            is_dsv41_eager_prefill,
+            prefill_fused_index_q,
+        )
 
         indexer = layer.indexer
+        packed_dim = indexer.index_head_dim // 2
+        q_dev = index_q_b.device if index_q_b is not None else q_lora.device
+        t_rows = (index_q_b if index_q_b is not None else q_lora).shape[0]
+        if is_dsv41_eager_prefill(forward_batch, q_dev) and pos.numel() == t_rows:
+            q_packed, descale_q = prefill_fused_index_q(
+                indexer=indexer,
+                freqs_cis=layer.freqs_cis,
+                q_lora=q_lora,
+                index_q_b=index_q_b,
+                positions=pos,
+            )
+            w = (
+                index_weights.view(-1, indexer.n_heads)
+                if index_weights is not None
+                else self._dsv41_compute_index_weights(layer, x, forward_batch)
+            )
+            return q_packed, descale_q, w
+
         if index_q_b is not None:
-            # The fused v41f kernel already projected the indexer Q (the
-            # trailing index_q_dim columns of its 36864-wide q_b output). It is
-            # a split view with the q_b row stride, so materialize it first.
             q = index_q_b.contiguous()
             t = q.shape[0]
         else:
             t = q_lora.shape[0]
             q, _ = indexer.wq_b(q_lora)
-        packed_dim = indexer.index_head_dim // 2
         q = q.view(t, indexer.n_heads, indexer.index_head_dim)
-        # DeepseekV41Indexer is built without its own freqs_cis/rotary_emb, so
-        # the layer's own table (compress_rope_theta + YaRN) ropes its Q and
-        # the index K. Reuse prime_rope_cos_sin's memo when active (tail graph).
         cos, sin = rope_cos_sin(
             layer.freqs_cis,
             getattr(layer, "rotary_emb", None),
@@ -2021,14 +2249,23 @@ class LowRatioCompressAscendBackendMixin:
             qk_nope_dim=indexer.index_head_dim - indexer.rope_head_dim,
         )
         if not is_npu_arch35():
-            return q, None, indexer.head_weights(x).view(-1, indexer.n_heads).float()
+            w = (
+                index_weights.view(-1, indexer.n_heads)
+                if index_weights is not None
+                else indexer.head_weights(x).view(-1, indexer.n_heads)
+            )
+            return q, None, w
         q_packed, q_scale = torch_npu.npu_dynamic_mx_quant(
             q, dst_type=torch_npu.float4_e2m1fn_x2
         )
         q_packed = q_packed.view(torch.uint8).view(t, indexer.n_heads, packed_dim)
         # QLI wants the E8M0 scales observed as [..., 2, 2]; pure reshape.
         descale_q = q_scale.view(torch.uint8).view(t, indexer.n_heads, 2, 2)
-        w = indexer.head_weights(x).view(-1, indexer.n_heads).float()
+        w = (
+            index_weights.view(-1, indexer.n_heads)
+            if index_weights is not None
+            else self._dsv41_compute_index_weights(layer, x, forward_batch)
+        )
         return q_packed, descale_q, w
 
     def _dsv41_index_full_topk(
@@ -2041,6 +2278,7 @@ class LowRatioCompressAscendBackendMixin:
         *,
         candidate: bool = False,
         index_q_b=None,
+        index_weights=None,
     ):
         """Score the compressed history with ``quant_lightning_indexer``.
 
@@ -2054,8 +2292,15 @@ class LowRatioCompressAscendBackendMixin:
         t = (index_q_b if index_q_b is not None else q_lora).shape[0]
         packed_dim = indexer.index_head_dim // 2
         q_packed, descale_q, w = self._dsv41_index_q(
-            layer, x, q_lora, pos, index_q_b=index_q_b, forward_batch=forward_batch
+            layer,
+            x,
+            q_lora,
+            pos,
+            index_q_b=index_q_b,
+            forward_batch=forward_batch,
+            index_weights=index_weights,
         )
+        w = w.float()
 
         k = pool.get_index_k(layer.layer_id)
         if not is_npu_arch35():
@@ -2157,7 +2402,14 @@ class LowRatioCompressAscendBackendMixin:
         )
 
     def _dsv41_index_qsli_topk(
-        self, layer, x, q_lora, pos, forward_batch, index_q_b=None
+        self,
+        layer,
+        x,
+        q_lora,
+        pos,
+        forward_batch,
+        index_q_b=None,
+        index_weights=None,
     ):
         """Level two: rescore the published candidate blocks with this layer's Q.
 
@@ -2183,8 +2435,15 @@ class LowRatioCompressAscendBackendMixin:
                 f"{candidate_indices.shape[0]} rows published, {t} needed."
             )
         q_packed, descale_q, w = self._dsv41_index_q(
-            layer, x, q_lora, pos, index_q_b=index_q_b, forward_batch=forward_batch
+            layer,
+            x,
+            q_lora,
+            pos,
+            index_q_b=index_q_b,
+            forward_batch=forward_batch,
+            index_weights=index_weights,
         )
+        w = w.float()
         if not is_npu_arch35():
             indices, _ = _dsv41_a3_ops().sparse_indexer(
                 q_packed,
@@ -2289,6 +2548,12 @@ class LowRatioCompressAscendBackendMixin:
         """
         if not is_npu_arch35():
             # arch22 LI V2/V3 and SLI do not consume a metadata tensor.
+            return {}
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+            use_deepinfer_index_k,
+        )
+
+        if use_deepinfer_index_k(forward_batch.positions.device):
             return {}
         fm = self.forward_metadata
         if kv_lens is None:
@@ -3129,9 +3394,30 @@ class LowRatioCompressAscendBackendMixin:
         win_size = int(layout.size)
         win_cache = pool.get_swa_buffer(layer.layer_id).view(torch.uint8)
         page = int(win_cache.shape[1])
-        cmp_gather = None
-        cmp_remapped = None
-        cmp_size = 0
+        head_dim = int(attention_q.shape[-1])
+        win_seg_memo = getattr(fm, "_dsv41_win_segments_memo", None)
+        if win_seg_memo is not None and win_seg_memo[0] == (win_size, page):
+            win_segments = win_seg_memo[1]
+        else:
+            win_pages = -(-win_size // page)
+            win_arange = torch.arange(
+                win_pages, dtype=torch.int64, device=attention_q.device
+            ).unsqueeze(1)
+            win_segments = torch.cat(
+                (
+                    win_arange,
+                    torch.zeros_like(win_arange),
+                    torch.minimum(
+                        torch.full_like(win_arange, page),
+                        torch.full_like(win_arange, win_size) - win_arange * page,
+                    ),
+                    win_arange * page,
+                ),
+                dim=1,
+            ).to(torch.int32).contiguous()
+            setattr(fm, "_dsv41_win_segments_memo", ((win_size, page), win_segments))
+
+        win_index_src = fm.dsv41_win_sparse_indices
         if compress_ratio > 0:
             topk = getattr(fm, f"c{compress_ratio}_topk_indices", None)
             if topk is None:
@@ -3143,10 +3429,37 @@ class LowRatioCompressAscendBackendMixin:
             item = pool.layer_mapping[layer.layer_id]
             key = (int(compress_ratio), int(item.compress_layer_id))
             cached = self._dsv41_prefill_gather.get(key)
-            if cached is not None and cached["topk"] is topk:
-                cmp_gather = cached["kv"]
+            if (
+                cached is not None
+                and cached["topk"] is topk
+                and cached["win_size"] == win_size
+            ):
+                kv = cached["kv"]
                 cmp_remapped = cached["index"]
-                cmp_size = int(cmp_gather.shape[0])
+                cmp_size = int(kv.shape[0]) - win_size
+                if (
+                    cached.get("win_index_src") is win_index_src
+                    and cached.get("t") == t
+                ):
+                    kv_index = cached["kv_index"]
+                else:
+                    win_flat = win_index_src[:t].reshape(t, -1)
+                    if cmp_size:
+                        cmp_index = torch.where(
+                            cmp_remapped[:t] >= 0,
+                            cmp_remapped[:t] + win_size,
+                            cmp_remapped[:t],
+                        )
+                        kv_index = torch.cat((win_flat, cmp_index), dim=-1)
+                    else:
+                        kv_index = win_flat
+                    pad_cols = (-kv_index.shape[1]) % 128
+                    if pad_cols:
+                        kv_index = F.pad(kv_index, (0, pad_cols), value=-1)
+                    kv_index = kv_index.contiguous()
+                    cached["win_index_src"] = win_index_src
+                    cached["t"] = t
+                    cached["kv_index"] = kv_index
             else:
                 cmp_cache = pool.get_compress_buffer(
                     layer.layer_id, False
@@ -3160,8 +3473,8 @@ class LowRatioCompressAscendBackendMixin:
                     self._dsv41_dedup_scratch[compress_ratio] = scratch
                 unique, cmp_remapped = dedup_slots(topk[:t], scratch)
                 cmp_size = int(unique.numel())
-                cmp_gather = torch.empty(
-                    (cmp_size, 1, attention_q.shape[-1]),
+                kv = torch.empty(
+                    (win_size + cmp_size, 1, head_dim),
                     dtype=torch.bfloat16,
                     device=attention_q.device,
                 )
@@ -3173,53 +3486,67 @@ class LowRatioCompressAscendBackendMixin:
                         cmp_cache,
                         segments,
                         cmp_size,
-                        out=cmp_gather.view(cmp_size, -1),
+                        out=kv[win_size:].view(cmp_size, -1),
                     )
+                win_flat = win_index_src[:t].reshape(t, -1)
+                if cmp_size:
+                    cmp_index = torch.where(
+                        cmp_remapped[:t] >= 0,
+                        cmp_remapped[:t] + win_size,
+                        cmp_remapped[:t],
+                    )
+                    kv_index = torch.cat((win_flat, cmp_index), dim=-1)
+                else:
+                    kv_index = win_flat
+                pad_cols = (-kv_index.shape[1]) % 128
+                if pad_cols:
+                    kv_index = F.pad(kv_index, (0, pad_cols), value=-1)
+                kv_index = kv_index.contiguous()
                 self._dsv41_prefill_gather[key] = {
                     "topk": topk,
-                    "kv": cmp_gather,
+                    "win_size": win_size,
+                    "kv": kv,
                     "index": cmp_remapped,
+                    "win_index_src": win_index_src,
+                    "t": t,
+                    "kv_index": kv_index,
                 }
-        kv = torch.empty(
-            (win_size + cmp_size, 1, attention_q.shape[-1]),
-            dtype=torch.bfloat16,
-            device=attention_q.device,
-        )
-        # Window section: the whole staged [0, size) prefix, one segment per
-        # page (the last page is partial).
-        win_pages = -(-win_size // page)
-        win_arange = torch.arange(
-            win_pages, dtype=torch.int64, device=kv.device
-        ).unsqueeze(1)
-        win_segments = torch.cat(
-            (
-                win_arange,
-                torch.zeros_like(win_arange),
-                torch.minimum(
-                    torch.full_like(win_arange, page),
-                    torch.full_like(win_arange, win_size) - win_arange * page,
-                ),
-                win_arange * page,
-            ),
-            dim=1,
-        ).to(torch.int32).contiguous()
+        else:
+            win_only = getattr(fm, "_dsv41_win_only_prefill_memo", None)
+            if (
+                win_only is not None
+                and win_only["win_size"] == win_size
+                and win_only["win_index_src"] is win_index_src
+                and win_only["t"] == t
+            ):
+                kv = win_only["kv"]
+                kv_index = win_only["kv_index"]
+            else:
+                kv = torch.empty(
+                    (win_size, 1, head_dim),
+                    dtype=torch.bfloat16,
+                    device=attention_q.device,
+                )
+                kv_index = win_index_src[:t].reshape(t, -1)
+                pad_cols = (-kv_index.shape[1]) % 128
+                if pad_cols:
+                    kv_index = F.pad(kv_index, (0, pad_cols), value=-1)
+                kv_index = kv_index.contiguous()
+                setattr(
+                    fm,
+                    "_dsv41_win_only_prefill_memo",
+                    {
+                        "win_size": win_size,
+                        "win_index_src": win_index_src,
+                        "t": t,
+                        "kv": kv,
+                        "kv_index": kv_index,
+                    },
+                )
+
         load_paged_kv_cache(
             win_cache, win_segments, win_size, out=kv[:win_size].view(win_size, -1)
         )
-        if cmp_size:
-            kv[win_size:].copy_(cmp_gather)
-        win_index = fm.dsv41_win_sparse_indices[:t]
-        if cmp_size:
-            cmp_index = torch.where(
-                cmp_remapped[:t] >= 0,
-                cmp_remapped[:t] + win_size,
-                cmp_remapped[:t],
-            )
-            kv_index = torch.cat(
-                (win_index.reshape(t, -1), cmp_index), dim=-1
-            ).contiguous()
-        else:
-            kv_index = win_index.reshape(t, -1).contiguous()
         out = dsv41_flashmla_sparse_prefill(
             attention_q,
             kv,
@@ -3431,11 +3758,7 @@ class LowRatioCompressAscendBackendMixin:
         """Fill capacity-sized ratio-1/2 rows from one live token layout.
 
         Ratio 1 keeps token order (mask in place); ratio 2 stable-compacts
-        completed groups.  Eager build, aclgraph replay and prefill-graph
-        refresh all pass their fixed destination buffers here, so every caller
-        produces identical row layouts over the whole capacity, with dead rows
-        carrying the skip sentinel.  ``write_rows`` filters compressor writes
-        for a folded encoder-SWA replay.
+        completed groups (even when ``pad == n`` for ``bs >= n // 2``).
         """
         if positions.numel() != out_loc.numel():
             raise RuntimeError(
@@ -3448,7 +3771,6 @@ class LowRatioCompressAscendBackendMixin:
                 f"pos_dst={tuple(pos_dst.shape)} loc_dst={tuple(loc_dst.shape)}"
             )
         if ratio == 1 and pos_dst.shape[0] != positions.numel():
-            # Ratio 1 is token-indexed: one row per token, no compaction.
             raise RuntimeError(
                 "DSV4.1 ratio-1 rows need one row per token: "
                 f"positions={positions.numel()} dst={pos_dst.shape[0]}"
@@ -3467,8 +3789,6 @@ class LowRatioCompressAscendBackendMixin:
             write_rows=write_rows,
         )
         if ratio == 1:
-            # Ratio 1 has no fused compressor: row i is token i, so mask in
-            # place instead of compacting to keep the row order.
             pos_dst.copy_(torch.where(keep, pos_values, torch.zeros_like(pos_values)))
             loc_dst.copy_(
                 torch.where(
@@ -3489,8 +3809,11 @@ class LowRatioCompressAscendBackendMixin:
         positions = forward_batch.positions.reshape(-1).to(torch.int64)
         out_loc = forward_batch.out_cache_loc.reshape(-1).to(torch.int64)
         query_tokens = self._dsv41_query_row_count(forward_batch)
+        fm_mode = getattr(forward_batch, "forward_mode", None)
         is_a3_verify = (
-            query_tokens is not None and forward_batch.forward_mode.is_target_verify()
+            query_tokens is not None
+            and fm_mode is not None
+            and fm_mode.is_target_verify()
         )
         if is_a3_verify and out_loc.numel() < positions.numel():
             # Fixed-width A3 verify needs one slot per query row. Fill missing
@@ -3504,8 +3827,6 @@ class LowRatioCompressAscendBackendMixin:
         write_rows = None
         if fold_rows is not None:
             if ratio == 1:
-                # Ratio 1 is per-row: zeroing the replay rows keeps its row
-                # order and masks the write below.
                 out_loc = torch.zeros_like(out_loc).index_copy_(
                     0, fold_rows, out_loc[fold_rows]
                 )
@@ -3515,8 +3836,6 @@ class LowRatioCompressAscendBackendMixin:
                     write_rows[fold_rows.to(device=device, dtype=torch.int64)] = True
         bs = int(forward_batch.batch_size)
         if is_a3_verify:
-            # A3 verification uses fixed-width blocks. Keep ghost request rows
-            # out of both compressed pools without a device-side indptr search.
             width = int(forward_batch.spec_info.draft_token_num)
             rows = torch.arange(n, device=device)
             req = rows // width
@@ -3524,10 +3843,6 @@ class LowRatioCompressAscendBackendMixin:
             valid = (req < bs) & (rows % width < fm.seqused[safe_req])
             out_loc = torch.where(valid, out_loc, torch.zeros_like(out_loc))
         if skip_rows:
-            # Bounded-replay tail: no compressor runs there, so nothing reads the
-            # compacted rows. Keep the attributes well-typed and empty and still
-            # publish both page tables, which the tail's compressed attention and
-            # indexer-K writes address the pools through.
             setattr(
                 fm,
                 f"positions_cmp_padding_c{ratio}",
@@ -3538,15 +3853,10 @@ class LowRatioCompressAscendBackendMixin:
             )
             self._set_dsv41_ratio_tables(fm, ratio)
             return
-        if ratio == 1:
-            # Ratio 1 has no fused compressor: one row per token.
-            pos_row = torch.empty(n, dtype=torch.int64, device=device)
-            slot_row = torch.empty(n, dtype=torch.int32, device=device)
-        else:
-            # The fused compressor emits min(n, n // ratio + bs) rows.
-            pad = min(n, n // ratio + bs)
-            pos_row = torch.empty(pad, dtype=torch.int64, device=device)
-            slot_row = torch.empty(pad, dtype=torch.int32, device=device)
+
+        pad = n if ratio == 1 else min(n, n // ratio + bs)
+        pos_row = torch.empty(pad, dtype=torch.int64, device=device)
+        slot_row = torch.empty(pad, dtype=torch.int32, device=device)
         if pos_row.numel():
             self._dsv41_fill_ratio_rows(
                 ratio=ratio,
@@ -3595,7 +3905,7 @@ class LowRatioCompressAscendBackendMixin:
         """Allocate the aclgraph-persistent low-ratio buffers for one bs bucket."""
         t = bs * tokens_per_req
         for ratio in self._dsv41_low_ratios():
-            pad = min(t, t // ratio + bs)
+            pad = t if ratio == 1 else min(t, t // ratio + bs)
             setattr(
                 metadata,
                 f"positions_cmp_padding_c{ratio}",
@@ -3706,6 +4016,12 @@ class LowRatioCompressAscendBackendMixin:
                     buf = torch.zeros_like(probe)
                     self.graph_metadata[key] = buf
                 metadata.kernel_metadata[f"{attention_type}_metadata"] = buf
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+            use_deepinfer_index_k,
+        )
+
+        if use_deepinfer_index_k(device):
+            return
         for ratio in self._dsv41_low_ratios():
             probe = ds41.quant_lightning_indexer_metadata_dsl(
                 cu_seqlens_q=cu_seqlens_q,
@@ -4004,6 +4320,7 @@ class DeepseekV4AscendAttnBackend(
         self._dsv4_index_topk = hf.index_topk
         self._dsv4_index_n_heads = hf.index_n_heads
         self._dsv4_index_head_dim = hf.index_head_dim
+        self._dsv4_context_len = int(getattr(cfg, "context_len", 0) or 0)
         self._dsv4_compress_ratios = hf.compress_ratios
         # Two-level indexer: the layer that publishes candidate blocks and the
         # consumer layers that rescore inside them. -1 / 0 on a plain V4 model.
@@ -4222,6 +4539,12 @@ class DeepseekV4AscendAttnBackend(
         The caller has already rejected non-arch35 devices; this method owns
         the remaining topology and candidate-spec constraints.
         """
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+            use_deepinfer_index_k,
+        )
+
+        if use_deepinfer_index_k(self.device):
+            return False
         parallel = get_parallel()
         if parallel.pp_size != 1:
             raise ValueError(
@@ -6398,6 +6721,12 @@ class DeepseekV4AscendAttnBackend(
     def can_capture_prefill_tail_attention(self, *, outer_rows: int) -> bool:
         if not envs.SGLANG_OPT_DSV41_CAPTURE_TAIL_ATTENTION.get():
             return False
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+            use_deepinfer_index_k,
+        )
+
+        if use_deepinfer_index_k(self.device):
+            return False
         batch = self.prefill_graph_replay_batch
         if batch is None:
             return False
@@ -6428,9 +6757,14 @@ class DeepseekV4AscendAttnBackend(
         and attention into one unbroken graph over fixed exact-tail metadata."""
         if not envs.SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_CAPTURE_ATTENTION.get():
             return False
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+            use_deepinfer_index_k,
+        )
+
         if (
             not self._dsv4_is_v41_model
             or not is_npu_arch35()
+            or use_deepinfer_index_k(self.device)
             or self._is_dspark_algorithm
             or self.request_window is not None
             or self.token_to_kv_pool.layer_transfer_counter is not None
