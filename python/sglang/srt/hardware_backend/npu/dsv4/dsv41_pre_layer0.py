@@ -33,8 +33,9 @@ import torch
 from sglang.srt.utils import is_npu
 
 # Stage names. One persistent stream each, so the stages do not serialize each
-# other; the late-layer tail is not needed until Layer 40+, the Engram hashes
-# not until the first Engram layer.
+# other; compressed metadata is not needed until the first ratio>0 layer (L02),
+# the late-layer tail not until Layer 20+, and Engram hashes not until L01+.
+PRE_LAYER0_COMPRESS_STAGE = "dsv41_compress_metadata"
 PRE_LAYER0_TAIL_STAGE = "dsv41_tail_metadata"
 PRE_LAYER0_ENGRAM_STAGE = "dsv41_engram_hash"
 
@@ -144,6 +145,15 @@ def join_pending_stage(name: str, device: torch.device) -> bool:
     candidate consumer.
     """
     event = _PENDING.pop(_key(name, device), None)
+    if event is None:
+        return False
+    torch.npu.current_stream().wait_event(event)
+    return True
+
+
+def peek_wait_pending_stage(name: str, device: torch.device) -> bool:
+    """Order the current (typically another side) stream after ``name`` without popping its event."""
+    event = _PENDING.get(_key(name, device))
     if event is None:
         return False
     torch.npu.current_stream().wait_event(event)

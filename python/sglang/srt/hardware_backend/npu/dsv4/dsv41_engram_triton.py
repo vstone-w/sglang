@@ -76,6 +76,8 @@ def _engram_hash_npu_kernel(
     COLS_PAD: tl.constexpr,
     BLOCK_T: tl.constexpr,
     ROWS_FROM_STARTS: tl.constexpr,
+    SINGLE_REQ: tl.constexpr,
+    WRITE_TOKENS: tl.constexpr,
 ):
     t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     tmask = t < num_tokens
@@ -90,7 +92,10 @@ def _engram_hash_npu_kernel(
         r = (t // BLOCK).to(tl.int64)
         off = t - (t // BLOCK) * BLOCK
     else:
-        if ROWS_FROM_STARTS:
+        if SINGLE_REQ:
+            r = tl.zeros((BLOCK_T,), tl.int64)
+            off = t - tl.load(starts_ptr).to(tl.int32)
+        elif ROWS_FROM_STARTS:
             # Upper bound handles adjacent starts from zero-length requests. The
             # batch size and the step count are runtime values: as constexprs
             # every new batch size would compile a fresh specialization.
@@ -105,9 +110,10 @@ def _engram_hash_npu_kernel(
                 lo = tl.where(right, mid + 1, lo)
                 hi = tl.where(right, hi, mid)
             r = tl.maximum(lo - 1, 0).to(tl.int64)
+            off = t - tl.load(starts_ptr + r, mask=real, other=0).to(tl.int32)
         else:
             r = tl.load(row_ptr + t, mask=real, other=0).to(tl.int64)
-        off = t - tl.load(starts_ptr + r, mask=real, other=0).to(tl.int32)
+            off = t - tl.load(starts_ptr + r, mask=real, other=0).to(tl.int32)
     if HIST_VIA_SLOTS:
         hrow = tl.load(slots_ptr + r, mask=real, other=0).to(tl.int64)
     else:
@@ -153,7 +159,9 @@ def _engram_hash_npu_kernel(
             token_map_ptr + tl.where(blk != 0, 0, tok), mask=tmask, other=0
         ).to(tl.int64)
         comp = tl.where(blk != 0, pad_value, mapped)
-        tl.store(tokens_out_ptr + t * N + s, tok.to(tl.int32), mask=tmask)
+        if WRITE_TOKENS:
+            if layer == 0:
+                tl.store(tokens_out_ptr + t * N + s, tok.to(tl.int32), mask=tmask)
         mult = tl.load(mult_ptr + layer * N + s).to(tl.int64)
         band = cols >= (s - 1) * H
         prod = (comp * mult)[:, None]
@@ -193,7 +201,8 @@ def engram_hash_ids_npu(
     mm_pad_shift: int,
     block_t: int = 32,
     extend_bs: int = 0,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    write_tokens: bool = True,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """The Ascend counterpart of ``engram_hash_ids``: hashes plus the windows.
 
     ``history`` is the ``[rows, N - 1]`` int32 history this forward reads --
@@ -216,7 +225,11 @@ def engram_hash_ids_npu(
     device = input_ids.device
     cols = (N - 1) * H
     out = torch.empty(num_tokens, L, cols, dtype=torch.int64, device=device)
-    tokens = torch.empty(num_tokens, N, dtype=torch.int32, device=device)
+    tokens = (
+        torch.empty(num_tokens, N, dtype=torch.int32, device=device)
+        if write_tokens
+        else None
+    )
     if num_tokens == 0:
         return out, tokens
     dummy = out  # pointer slot never dereferenced under its constexpr
@@ -231,12 +244,12 @@ def engram_hash_ids_npu(
         multipliers,
         primes,
         offsets,
-        tokens,
+        tokens if tokens is not None else dummy,
         out,
         num_tokens,
         num_real,
         extend_bs,
-        extend_bs.bit_length(),
+        max(1, extend_bs.bit_length()),
         pad_id,
         image_token_id if image_token_id is not None else -1,
         mm_pad_shift,
@@ -251,6 +264,114 @@ def engram_hash_ids_npu(
         COLS_PAD=triton.next_power_of_2(cols),
         BLOCK_T=block_t,
         ROWS_FROM_STARTS=extend_bs > 0,
+        SINGLE_REQ=(mode == MODE_EXTEND and extend_bs == 1 and row is None),
+        WRITE_TOKENS=write_tokens,
         num_warps=4,
     )
     return out, tokens
+
+
+@triton.jit
+def _engram_commit_extend_history_npu_kernel(
+    history_ptr,
+    tokens_ptr,
+    slots_ptr,
+    starts_ptr,
+    lens_ptr,
+    out_loc_ptr,
+    num_tokens,
+    bs,
+    N: tl.constexpr,
+    HAS_OUT_LOC: tl.constexpr,
+):
+    r = tl.program_id(0)
+    in_b = r < bs
+    length = tl.load(lens_ptr + r, mask=in_b, other=0).to(tl.int64)
+    start = tl.load(starts_ptr + r, mask=in_b, other=0).to(tl.int64)
+    last = tl.minimum(tl.maximum(start + length - 1, 0), num_tokens - 1)
+    live = in_b & (length > 0)
+    if HAS_OUT_LOC:
+        live = live & (tl.load(out_loc_ptr + last, mask=live, other=0) != 0)
+    slot = tl.load(slots_ptr + r, mask=live, other=0).to(tl.int64)
+    col = tl.arange(0, N)
+    cmask = live & (col < (N - 1))
+    src_col = tl.maximum((N - 2) - col, 0)
+    value = tl.load(tokens_ptr + last * N + src_col, mask=cmask, other=0)
+    tl.store(
+        history_ptr + slot * (N - 1) + col,
+        value.to(history_ptr.dtype.element_ty),
+        mask=cmask,
+    )
+
+
+def _contig_1d(t: torch.Tensor) -> torch.Tensor:
+    v = t.reshape(-1)
+    return v if v.is_contiguous() else v.contiguous()
+
+
+def engram_hash_extend_and_commit_npu(
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    history: torch.Tensor,
+    commit_history: torch.Tensor,
+    req_slots: torch.Tensor,
+    starts: torch.Tensor,
+    lengths: torch.Tensor,
+    num_real: int,
+    history_via_slots: bool,
+    out_cache_loc: Optional[torch.Tensor],
+    token_map: torch.Tensor,
+    multipliers: torch.Tensor,
+    primes: torch.Tensor,
+    offsets: torch.Tensor,
+    pad_id: int,
+    image_token_id: Optional[int] = None,
+    mm_pad_shift: int = 0,
+) -> torch.Tensor:
+    """Eager NPU extend: hash without ``repeat_interleave`` row map, then commit in 1 launch."""
+    req_slots_1d = _contig_1d(req_slots)
+    starts_1d = _contig_1d(starts)
+    lengths_1d = _contig_1d(lengths)
+    bs = int(req_slots_1d.numel())
+    assert 0 <= num_real <= input_ids.numel()
+    assert starts_1d.numel() == lengths_1d.numel() == bs
+    assert history.is_contiguous() and commit_history.is_contiguous()
+
+    out, tokens = engram_hash_ids_npu(
+        input_ids,
+        positions,
+        mode=MODE_EXTEND,
+        history=history,
+        token_map=token_map,
+        multipliers=multipliers,
+        primes=primes,
+        offsets=offsets,
+        pad_id=pad_id,
+        num_real=num_real,
+        req_slots=req_slots_1d if history_via_slots else None,
+        block=1,
+        row=None,
+        starts=starts_1d,
+        image_token_id=image_token_id,
+        mm_pad_shift=mm_pad_shift,
+        extend_bs=bs,
+        write_tokens=True,
+    )
+    if input_ids.numel() > 0 and bs > 0 and tokens is not None:
+        out_loc_1d = _contig_1d(out_cache_loc) if out_cache_loc is not None else None
+        N = int(multipliers.shape[1])
+        _engram_commit_extend_history_npu_kernel[(bs,)](
+            commit_history,
+            tokens,
+            req_slots_1d,
+            starts_1d,
+            lengths_1d,
+            out_loc_1d if out_loc_1d is not None else out,
+            int(input_ids.numel()),
+            bs,
+            N=N,
+            HAS_OUT_LOC=out_loc_1d is not None,
+            num_warps=1,
+        )
+    return out

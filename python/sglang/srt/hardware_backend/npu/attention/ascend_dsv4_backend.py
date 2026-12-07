@@ -4,7 +4,7 @@ import copy
 import functools
 import logging
 import math
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
@@ -30,9 +30,12 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.dsv4.dsv41_pre_layer0 import (
+    PRE_LAYER0_COMPRESS_STAGE,
     PRE_LAYER0_TAIL_STAGE,
     join_pending_stage,
     optional_aux_stage,
+    peek_wait_pending_stage,
+    pre_layer0_aux_streams_available,
 )
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPURequestWindowController,
@@ -1611,6 +1614,7 @@ class LowRatioCompressAscendBackendMixin:
         """Runs on every ratio 1/2 layer before its attention."""
         if forward_batch.forward_mode.is_idle():
             return
+        join_pending_stage(PRE_LAYER0_COMPRESS_STAGE, positions.device)
         if forward_batch.encoder_swa_replay:
             run_compressor = False
         if layer.layer_id == self.tail_source_kv_layer_id:
@@ -1730,6 +1734,7 @@ class LowRatioCompressAscendBackendMixin:
     def write_tail_source_kv(self, *, layer, x, positions, forward_batch) -> None:
         """Write the tail source layer's compressed KV and index K on the full
         extend; NPU's index step owns the K store CUDA does in compress."""
+        join_pending_stage(PRE_LAYER0_COMPRESS_STAGE, positions.device)
         if layer.compress_ratio not in (1, 2) or layer.compressor is None:
             raise RuntimeError(
                 "decoder SWA bounded replay needs a ratio-1/2 source layer with "
@@ -2908,12 +2913,74 @@ class LowRatioCompressAscendBackendMixin:
             lens = torch.where(live_mask, lens, torch.zeros_like(lens))
         dst.copy_(lens.to(torch.int32).view(-1, 1))
 
+    def _zero_cmp_lengths(self, win_lengths: torch.Tensor) -> torch.Tensor:
+        if not pre_layer0_aux_streams_available(win_lengths.device):
+            return torch.zeros_like(win_lengths)
+        n = int(win_lengths.shape[0])
+        buf = self._dsv41_zero_cmp_len_buf
+        if buf is None or buf.device != win_lengths.device or buf.shape[0] < n:
+            cap = max(8192, 1 << (max(1, n) - 1).bit_length())
+            buf = torch.zeros((cap, 1), dtype=win_lengths.dtype, device=win_lengths.device)
+            self._dsv41_zero_cmp_len_buf = buf
+        return buf[:n]
+
+    def _will_enter_bounded_replay_tail(self, forward_batch: ForwardBatch) -> bool:
+        if (
+            self._dsv41_late_layer_start is None
+            or self.low_ratio_prefill_graph
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+            or self._decoder_tail_needs_full_extend(forward_batch)
+        ):
+            return False
+        extend_cpu = forward_batch.extend_seq_lens_cpu
+        seq_cpu = forward_batch.seq_lens_cpu
+        if extend_cpu is None or seq_cpu is None:
+            return False
+        total_ext = (
+            int(extend_cpu.sum().item())
+            if torch.is_tensor(extend_cpu)
+            else sum(int(x) for x in extend_cpu)
+        )
+        return total_ext > 0
+
+    def _active_dsv41_attn_low_ratios(self, forward_batch: ForwardBatch) -> list[int]:
+        fm = self.forward_metadata
+        if (
+            not envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+            or self.low_ratio_prefill_graph
+            or getattr(fm, "dsv41_cp_kv_lens", None) is not None
+            or not pre_layer0_aux_streams_available(forward_batch.positions.device)
+        ):
+            return self._dsv41_low_ratios()
+        if getattr(fm, "dsv41_win_floor", None) is not None:
+            if self._dsv41_tail_attn_low_ratios is not None:
+                return self._dsv41_tail_attn_low_ratios
+            return self._dsv41_low_ratios()
+        if (
+            self._dsv41_full_attn_low_ratios is not None
+            and self._will_enter_bounded_replay_tail(forward_batch)
+        ):
+            return self._dsv41_full_attn_low_ratios
+        return self._dsv41_low_ratios()
+
+    def _store_dsv41_dispatch_metadata(self, fm, out: dict) -> dict:
+        kept: dict = {}
+        for key, metadata in out.items():
+            # aclgraph binds the address at capture: refresh in place.
+            buf = fm.kernel_metadata.get(key)
+            if buf is not None and buf.shape == metadata.shape:
+                buf.copy_(metadata)
+                metadata = buf
+            kept[key] = metadata
+        return kept
+
     def _dsv41_attention_kernel_metadata(self, forward_batch: ForwardBatch) -> dict:
         """Prepare per-row geometry and dispatch tables for the active attention ABI."""
         fm = self.forward_metadata
+        active_low_ratios = self._active_dsv41_attn_low_ratios(forward_batch)
         if not is_npu_arch35():
             out = {}
-            for ratio in (0, *self._dsv41_low_ratios()):
+            for ratio in (0, *active_low_ratios):
                 key = "win_metadata" if ratio == 0 else f"c{ratio}a_metadata"
                 metadata = _dsv41_a3_ops().metadata(
                     self._dsv4_q_head_num,
@@ -2933,28 +3000,91 @@ class LowRatioCompressAscendBackendMixin:
             return out
         if self.use_dsv41_flashmla:
             self._dsv41_window_indices(forward_batch)
-            for ratio in self._dsv41_low_ratios():
+            for ratio in active_low_ratios:
                 self._dsv41_cmp_topk_length(forward_batch, ratio)
             return {}
-        _, win_lengths = self._dsv41_window_indices(forward_batch)
-        cmp_lengths_by_ratio = {
-            ratio: self._dsv41_cmp_topk_length(forward_batch, ratio)
-            for ratio in self._dsv41_low_ratios()
-        }
+
+        positions = forward_batch.positions.reshape(-1)
+        t = int(positions.numel())
+        q_rows = self._dsv41_query_row_count(forward_batch)
+        layout = getattr(fm, "request_window_layout", None)
+        if (
+            envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+            and positions.device.type == "npu"
+            and layout is None
+            and (q_rows is None or q_rows == t)
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_pre_layer0_triton import (
+                fill_window_and_cmp_lengths_npu,
+            )
+
+            topk = int(self._dsv4_sliding_window_size)
+            win_indices = getattr(fm, "dsv41_win_sparse_indices", None)
+            win_lengths = getattr(fm, "dsv41_win_topk_length", None)
+            if win_indices is None or win_indices.shape[0] != t:
+                win_indices = torch.empty(
+                    (t, 1, topk), dtype=torch.int32, device=positions.device
+                )
+                win_lengths = torch.empty(
+                    (t, 1), dtype=torch.int32, device=positions.device
+                )
+                setattr(fm, "dsv41_win_sparse_indices", win_indices)
+                setattr(fm, "dsv41_win_topk_length", win_lengths)
+            cmp_lengths_by_ratio = {}
+            for ratio in active_low_ratios:
+                buf = getattr(fm, f"dsv41_cmp_topk_length_c{ratio}", None)
+                if buf is None or buf.shape[0] != t:
+                    buf = torch.empty(
+                        (t, 1), dtype=torch.int32, device=positions.device
+                    )
+                    setattr(fm, f"dsv41_cmp_topk_length_c{ratio}", buf)
+                cmp_lengths_by_ratio[ratio] = buf
+            floor = getattr(fm, "dsv41_win_floor", None)
+            emit_raw = bool(
+                forward_batch.forward_mode.is_extend_without_speculative()
+                and pre_layer0_aux_streams_available(positions.device)
+            )
+            unclamped = fill_window_and_cmp_lengths_npu(
+                positions=positions,
+                live_mask=self._dsv41_live_rows_for(fm, forward_batch, t),
+                floor=floor if floor is not None and floor.numel() == t else None,
+                win_indices=win_indices,
+                win_lengths=win_lengths,
+                cmp_lengths_by_ratio=cmp_lengths_by_ratio,
+                index_topk=int(self._dsv4_index_topk),
+                emit_unclamped=emit_raw,
+            )
+            if emit_raw:
+                setattr(fm, "_dsv41_unclamped_cmp_lens", unclamped)
+        else:
+            _, win_lengths = self._dsv41_window_indices(forward_batch)
+            cmp_lengths_by_ratio = {
+                ratio: self._dsv41_cmp_topk_length(forward_batch, ratio)
+                for ratio in active_low_ratios
+            }
+
+        if getattr(fm, "_defer_compress_stage", False) and active_low_ratios:
+            setattr(
+                fm,
+                "_deferred_attn_dispatch_args",
+                (
+                    fm.actual_seq_lengths_q_pa,
+                    win_lengths,
+                    cmp_lengths_by_ratio,
+                    active_low_ratios,
+                ),
+            )
+            immediate_ratios: tuple[int, ...] = (0,)
+        else:
+            immediate_ratios = (0, *active_low_ratios)
+
         out = self._dsv41_attention_dispatch_metadata(
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             win_lengths=win_lengths,
             cmp_lengths_by_ratio=cmp_lengths_by_ratio,
+            ratios=immediate_ratios,
         )
-        kept: dict = {}
-        for key, metadata in out.items():
-            # aclgraph binds the address at capture: refresh in place.
-            buf = fm.kernel_metadata.get(key)
-            if buf is not None and buf.shape == metadata.shape:
-                buf.copy_(metadata)
-                metadata = buf
-            kept[key] = metadata
-        return kept
+        return self._store_dsv41_dispatch_metadata(fm, out)
 
     def _dsv41_attention_dispatch_metadata(
         self,
@@ -2962,6 +3092,7 @@ class LowRatioCompressAscendBackendMixin:
         cu_seqlens_q: torch.Tensor,
         win_lengths: torch.Tensor,
         cmp_lengths_by_ratio: dict,
+        ratios: Optional[tuple[int, ...] | list[int]] = None,
     ) -> dict:
         """Build the MQSMLA dispatch tables from explicit capacity buffers.
 
@@ -2975,11 +3106,12 @@ class LowRatioCompressAscendBackendMixin:
         # The DSV4 pool exposes qk_nope/qk_rope head dims but no ``head_dim``
         # attribute (an AttributeError); take the width from the backend config.
         head_dim = int(self._dsv4_head_dim)
+        target_ratios = (0, *self._dsv41_low_ratios()) if ratios is None else ratios
         out = {}
-        for ratio in (0, *self._dsv41_low_ratios()):
+        for ratio in target_ratios:
             attention_type = "win" if ratio == 0 else f"c{ratio}a"
             if ratio == 0:
-                cmp_lengths = torch.zeros_like(win_lengths)
+                cmp_lengths = self._zero_cmp_lengths(win_lengths)
             else:
                 cmp_lengths = cmp_lengths_by_ratio[ratio]
             key = f"{attention_type}_metadata"
@@ -3169,6 +3301,8 @@ class LowRatioCompressAscendBackendMixin:
     def _dsv41_mqsmla_attention(
         self, q, layer, forward_batch, attn_sink, compress_ratio, out=None
     ) -> torch.Tensor:
+        if compress_ratio > 0:
+            join_pending_stage(PRE_LAYER0_COMPRESS_STAGE, q.device)
         fm = self.forward_metadata
         pool = self.token_to_kv_pool
         metadata = fm.kernel_metadata[
@@ -3692,6 +3826,132 @@ class LowRatioCompressAscendBackendMixin:
             layer > source for layer in self._dsv41_index_source_layers
         )
 
+    @staticmethod
+    def _extract_host_only_ints(values, bs: int) -> Optional[list[int]]:
+        """Extract ``bs`` ints from a host sequence/CPU tensor without device sync."""
+        if values is None:
+            return None
+        if isinstance(values, (list, tuple)):
+            return [int(v) for v in values[:bs]] if len(values) >= bs else None
+        if isinstance(values, torch.Tensor) and values.device.type == "cpu":
+            return [int(v) for v in values[:bs].tolist()] if values.numel() >= bs else None
+        return None
+
+    def _try_pack_prefill_seq_metadata(
+        self, forward_batch: ForwardBatch, fm: ForwardMetadata, device: torch.device
+    ) -> bool:
+        """Pack extend sequence/prefix cumulative scalars into one async H2D copy."""
+        if (
+            not envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+            or not self._dsv4_has_low_ratio
+            or self.low_ratio_prefill_graph
+            or not pre_layer0_aux_streams_available(device)
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            return False
+        bs = int(forward_batch.batch_size)
+        if bs <= 0:
+            return False
+        seq_q_list = self._extract_host_only_ints(
+            getattr(forward_batch, "extend_seq_lens_cpu", None), bs
+        )
+        if seq_q_list is None:
+            return False
+        prefix_list = self._extract_host_only_ints(
+            getattr(forward_batch, "extend_prefix_lens_cpu", None), bs
+        )
+        if prefix_list is None:
+            seq_total_list = self._extract_host_only_ints(
+                getattr(forward_batch, "seq_lens_cpu", None), bs
+            )
+            if seq_total_list is not None:
+                prefix_list = [
+                    max(0, tot - q) for tot, q in zip(seq_total_list, seq_q_list)
+                ]
+
+        cu_q_list = [0] * (bs + 1)
+        acc_q = 0
+        for i, sq in enumerate(seq_q_list):
+            acc_q += sq
+            cu_q_list[i + 1] = acc_q
+
+        use_pin = device.type == "npu"
+        if prefix_list is not None:
+            cu_k_list = [0] * (bs + 1)
+            cu_c_list = [0] * (bs + 1)
+            acc_k = 0
+            acc_c = 0
+            for i, (sp, sq) in enumerate(zip(prefix_list, seq_q_list)):
+                ep = sp + sq
+                acc_k += ep
+                acc_c += max(0, (ep // 2) - (sp // 2))
+                cu_k_list[i + 1] = acc_k
+                cu_c_list[i + 1] = acc_c
+            flat = cu_q_list + seq_q_list + prefix_list + cu_k_list + cu_c_list
+            packed_cpu = torch.tensor(flat, dtype=torch.int32, pin_memory=use_pin)
+            packed_dev = packed_cpu.to(device=device, non_blocking=True)
+            o1 = bs + 1
+            o2 = o1 + bs
+            o3 = o2 + bs
+            o4 = o3 + (bs + 1)
+            o5 = o4 + (bs + 1)
+            fm._pinned_actual_q = packed_cpu
+            fm.actual_seq_lengths_q_pa_cpu = packed_cpu[:o1]
+            fm.actual_seq_lengths_q_pa = packed_dev[:o1]
+            fm.actual_seq_lengths_q = packed_dev[1:o1]
+            fm._prepacked_prefill_seq = {
+                "cu_q_list": cu_q_list,
+                "seq_q_list": seq_q_list,
+                "prefix_list": prefix_list,
+                "cu_c_total": cu_c_list[bs],
+                "max_cap": max(1, max(seq_q_list, default=0)),
+                "seqused": packed_dev[o1:o2],
+                "start_pos": packed_dev[o2:o3],
+                "cu_q": packed_dev[:o1],
+                "cu_k": packed_dev[o3:o4],
+                "cu_comp": packed_dev[o4:o5],
+            }
+            return True
+
+        flat = cu_q_list + seq_q_list
+        packed_cpu = torch.tensor(flat, dtype=torch.int32, pin_memory=use_pin)
+        packed_dev = packed_cpu.to(device=device, non_blocking=True)
+        o1 = bs + 1
+        fm._pinned_actual_q = packed_cpu
+        fm.actual_seq_lengths_q_pa_cpu = packed_cpu[:o1]
+        fm.actual_seq_lengths_q_pa = packed_dev[:o1]
+        fm.actual_seq_lengths_q = packed_dev[1:o1]
+        fm._prepacked_prefill_seq = {
+            "cu_q_list": cu_q_list,
+            "seq_q_list": seq_q_list,
+            "prefix_list": None,
+            "max_cap": max(1, max(seq_q_list, default=0)),
+            "seqused": packed_dev[o1 : o1 + bs],
+        }
+        return True
+
+    def _maybe_prebuild_deepinfer_index_plan(
+        self, forward_batch: ForwardBatch, fm: ForwardMetadata
+    ) -> None:
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+            use_deepinfer_index_k,
+        )
+
+        pos = forward_batch.positions
+        if not use_deepinfer_index_k(pos.device):
+            return
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_deepinfer_indexer import (
+            prebuild_prefill_index_plans,
+        )
+
+        active_ratios = self._active_dsv41_attn_low_ratios(forward_batch)
+        q_rows = self._dsv41_query_row_count(forward_batch)
+        rows = int(pos.numel()) if q_rows is None else min(int(pos.numel()), int(q_rows))
+        if rows > 0 and active_ratios:
+            prebuild_prefill_index_plans(
+                self, pos[:rows], forward_batch, rows, active_ratios, fm=fm
+            )
+
     def _build_low_ratio_compress_metadata(
         self, forward_batch: ForwardBatch, *, skip_rows: bool = False
     ) -> None:
@@ -3709,6 +3969,83 @@ class LowRatioCompressAscendBackendMixin:
         if not ratios:
             return
         forward_mode = forward_batch.forward_mode
+        fm = self.forward_metadata
+        pre = getattr(fm, "_prepacked_prefill_seq", None)
+        if (
+            not skip_rows
+            and envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+            and pre is not None
+            and "cu_comp" in pre
+            and forward_mode.is_extend_without_speculative()
+            and getattr(forward_batch, "encoder_swa_compress_rows", None) is None
+            and getattr(fm, "dsv41_cp_kv_lens", None) is None
+            and forward_batch.positions.device.type == "npu"
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_pre_layer0_triton import (
+                fill_prefill_low_ratio_rows_npu,
+            )
+
+            positions = forward_batch.positions.reshape(-1)
+            out_loc = forward_batch.out_cache_loc.reshape(-1)
+            q_rows = self._dsv41_query_row_count(forward_batch)
+            n = min(int(positions.numel()), int(out_loc.numel()))
+            if q_rows is not None:
+                n = min(n, int(q_rows))
+            if n > 0:
+                bs = int(forward_batch.batch_size)
+                build_c1 = 1 in ratios
+                build_c2 = 2 in ratios
+                pos_c1, loc_c1, pos_c2, loc_c2, bmap_c2 = (
+                    fill_prefill_low_ratio_rows_npu(
+                        positions=positions[:n],
+                        out_loc=out_loc[:n],
+                        cu_q=pre["cu_q"],
+                        start_pos=pre["start_pos"],
+                        cu_comp=pre["cu_comp"],
+                        total_comp=int(pre["cu_c_total"]),
+                        bs=bs,
+                        page_size=int(self.page_size),
+                        build_c1=build_c1,
+                        build_c2=build_c2,
+                    )
+                )
+                if build_c1:
+                    setattr(fm, "positions_cmp_padding_c1", pos_c1)
+                    setattr(fm, "c1_loc", loc_c1)
+                    self._set_dsv41_ratio_tables(fm, 1)
+                if build_c2:
+                    setattr(fm, "positions_cmp_padding_c2", pos_c2)
+                    setattr(fm, "c2_loc", loc_c2)
+                    self._set_dsv41_ratio_tables(fm, 2)
+                    pad_c2 = int(pos_c2.numel())
+                    setattr(
+                        fm,
+                        "_dsv41_c2_prefill_meta",
+                        (
+                            (pad_c2, bs),
+                            (pre["cu_q"], pre["cu_k"], pre["cu_comp"], bmap_c2),
+                        ),
+                    )
+                    setattr(
+                        fm,
+                        "_dsv41_host_seq_pairs",
+                        (pre["prefix_list"], pre["seq_q_list"]),
+                    )
+                    raw_blk = getattr(fm, "dsv4_cycle_state_block_table", None)
+                    if raw_blk is not None:
+                        blk_slice = raw_blk[:bs]
+                        setattr(
+                            fm,
+                            "_dsv41_c2_state_block_i32",
+                            (
+                                blk_slice
+                                if blk_slice.dtype == torch.int32
+                                and blk_slice.is_contiguous()
+                                else blk_slice.to(torch.int32).contiguous()
+                            ),
+                        )
+                return
+
         if (
             forward_mode.is_decode()
             or forward_mode.is_extend_without_speculative()
@@ -4446,6 +4783,30 @@ class DeepseekV4AscendAttnBackend(
             get_exec().features.enable_decoder_swa_bounded_replay
             and not self.is_draft_worker
         )
+        kv_sources = getattr(hf, "kv_source_layer_ids", None)
+        self._dsv41_late_layer_start: Optional[int] = (
+            max(kv_sources)
+            if (
+                self.enable_decoder_swa_bounded_replay
+                and getattr(hf, "hc_pre_from_prev_sublayer", False)
+                and kv_sources
+            )
+            else None
+        )
+        if self._dsv41_late_layer_start is not None and self._dsv4_compress_ratios:
+            split = int(self._dsv41_late_layer_start)
+            full_set = set(self._dsv4_compress_ratios[:split])
+            tail_set = set(self._dsv4_compress_ratios[split:])
+            self._dsv41_full_attn_low_ratios: Optional[list[int]] = [
+                r for r in self._dsv41_low_ratios() if r in full_set
+            ]
+            self._dsv41_tail_attn_low_ratios: Optional[list[int]] = [
+                r for r in self._dsv41_low_ratios() if r in tail_set
+            ]
+        else:
+            self._dsv41_full_attn_low_ratios = None
+            self._dsv41_tail_attn_low_ratios = None
+        self._dsv41_zero_cmp_len_buf: Optional[torch.Tensor] = None
         # Tail metadata for the current extend; the model switches onto it at
         # late_layer_start and restores the full metadata in exit_late_layer_tail.
         self.tail_forward_metadata: Optional[ForwardMetadata] = None
@@ -6197,6 +6558,9 @@ class DeepseekV4AscendAttnBackend(
                 # here, so the metadata object is complete when this returns and
                 # `deepseek_v4` can read its shapes before joining the stream.
                 with stage:
+                    peek_wait_pending_stage(
+                        PRE_LAYER0_COMPRESS_STAGE, forward_batch.positions.device
+                    )
                     self.tail_forward_metadata = self._build_late_layer_tail_metadata(
                         forward_batch
                     )
@@ -6505,6 +6869,7 @@ class DeepseekV4AscendAttnBackend(
         # The tail metadata may have been built on a side stream; this is the
         # first consumer of its device data (Layer 40+), so join it here rather
         # than before Layer 0 and let it overlap the head layers.
+        join_pending_stage(PRE_LAYER0_COMPRESS_STAGE, forward_batch.positions.device)
         join_pending_stage(PRE_LAYER0_TAIL_STAGE, forward_batch.positions.device)
         tail_metadata = self.tail_forward_metadata
         assert tail_metadata is not None, "no tail metadata for this forward"
@@ -6542,6 +6907,7 @@ class DeepseekV4AscendAttnBackend(
     def prefill_graph_enter_late_layer_tail(self, forward_batch: ForwardBatch) -> None:
         # Same hand-off as the eager entry: the captured tail's device buffers
         # were written on the side stream this step.
+        join_pending_stage(PRE_LAYER0_COMPRESS_STAGE, forward_batch.positions.device)
         join_pending_stage(PRE_LAYER0_TAIL_STAGE, forward_batch.positions.device)
         self.prefill_graph_late_layer_saved = (
             self.forward_metadata,
@@ -6604,36 +6970,37 @@ class DeepseekV4AscendAttnBackend(
             and not forward_batch.forward_mode.is_draft_extend_v2()
             and not forward_batch.forward_mode.is_target_verify()
         ):
-            seq_lens_cpu = forward_batch.extend_seq_lens_cpu
-            if isinstance(seq_lens_cpu, list):
-                seq_lens_cpu = torch.tensor(seq_lens_cpu, dtype=torch.int32)
-            else:
-                seq_lens_cpu = seq_lens_cpu.int()
-            actual_q_cpu = torch.cumsum(seq_lens_cpu, dim=0).int()
-            if (
-                forward_batch.extend_seq_lens is not None
-                and forward_batch.extend_seq_lens.device == device
-            ):
-                actual_q = torch.cumsum(
-                    forward_batch.extend_seq_lens, dim=0, dtype=torch.int32
+            if not self._try_pack_prefill_seq_metadata(forward_batch, fm, device):
+                seq_lens_cpu = forward_batch.extend_seq_lens_cpu
+                if isinstance(seq_lens_cpu, list):
+                    seq_lens_cpu = torch.tensor(seq_lens_cpu, dtype=torch.int32)
+                else:
+                    seq_lens_cpu = seq_lens_cpu.int()
+                actual_q_cpu = torch.cumsum(seq_lens_cpu, dim=0).int()
+                if (
+                    forward_batch.extend_seq_lens is not None
+                    and forward_batch.extend_seq_lens.device == device
+                ):
+                    actual_q = torch.cumsum(
+                        forward_batch.extend_seq_lens, dim=0, dtype=torch.int32
+                    )
+                elif actual_q_cpu.numel() == 1:
+                    actual_q = torch.full(
+                        (1,), int(actual_q_cpu[0]), dtype=torch.int32, device=device
+                    )
+                else:
+                    pin_q = actual_q_cpu.pin_memory()
+                    fm._pinned_actual_q = pin_q
+                    actual_q = pin_q.to(device, non_blocking=True)
+                fm.actual_seq_lengths_q = actual_q
+                fm.actual_seq_lengths_q_pa = torch.cat(
+                    [torch.zeros(1, dtype=torch.int32, device=device), actual_q],
+                    dim=0,
                 )
-            elif actual_q_cpu.numel() == 1:
-                actual_q = torch.full(
-                    (1,), int(actual_q_cpu[0]), dtype=torch.int32, device=device
+                fm.actual_seq_lengths_q_pa_cpu = torch.cat(
+                    [torch.zeros(1, dtype=torch.int32), actual_q_cpu],
+                    dim=0,
                 )
-            else:
-                pin_q = actual_q_cpu.pin_memory()
-                fm._pinned_actual_q = pin_q
-                actual_q = pin_q.to(device, non_blocking=True)
-            fm.actual_seq_lengths_q = actual_q
-            fm.actual_seq_lengths_q_pa = torch.cat(
-                [torch.zeros(1, dtype=torch.int32, device=device), actual_q],
-                dim=0,
-            )
-            fm.actual_seq_lengths_q_pa_cpu = torch.cat(
-                [torch.zeros(1, dtype=torch.int32), actual_q_cpu],
-                dim=0,
-            )
         elif forward_batch.forward_mode.is_decode():
             B = forward_batch.batch_size
             fm.actual_seq_lengths_q = torch.arange(
@@ -6749,16 +7116,57 @@ class DeepseekV4AscendAttnBackend(
             self._init_cycle_state_block_table(forward_batch)
             self._build_seq_metadata_prefill(forward_batch)
             return fm
+
+        can_defer_compress = (
+            envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+            and envs.SGLANG_OPT_DSV41_PRE_LAYER0_MULTISTREAM.get()
+            and self._dsv4_has_low_ratio
+            and not self.low_ratio_prefill_graph
+            and win_floor is None
+            and getattr(fm, "dsv41_cp_kv_lens", None) is None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and bool(self._dsv4_compress_ratios)
+            and self._dsv4_compress_ratios[0] == 0
+            and pre_layer0_aux_streams_available(device)
+        )
+        fm._defer_compress_stage = can_defer_compress
         fm.kernel_metadata = self._compute_kernel_metadata(forward_batch)
 
-        if self._dsv4_compress_ratios:
-            self._build_npu_compress_metadata(
-                forward_batch,
-                # The bounded-replay tail runs no compressor, so its ratio
-                # rows have no consumer; the page tables still do.
-                skip_rows=win_floor is not None
-                and envs.SGLANG_NPU_DSV41_TAIL_SKIP_COMPRESS_ROWS.get(),
-            )
+        compress_stage = (
+            optional_aux_stage(True, PRE_LAYER0_COMPRESS_STAGE, device)
+            if can_defer_compress
+            else None
+        )
+        with compress_stage if compress_stage is not None else nullcontext():
+            deferred_args = getattr(fm, "_deferred_attn_dispatch_args", None)
+            if deferred_args is not None:
+                cu_q_pa, win_lens, cmp_lens_map, def_ratios = deferred_args
+                extra = self._dsv41_attention_dispatch_metadata(
+                    cu_seqlens_q=cu_q_pa,
+                    win_lengths=win_lens,
+                    cmp_lengths_by_ratio=cmp_lens_map,
+                    ratios=def_ratios,
+                )
+                fm.kernel_metadata.update(
+                    self._store_dsv41_dispatch_metadata(fm, extra)
+                )
+            if self._dsv4_compress_ratios:
+                self._build_npu_compress_metadata(
+                    forward_batch,
+                    # The bounded-replay tail runs no compressor, so its ratio
+                    # rows have no consumer; the page tables still do.
+                    skip_rows=win_floor is not None
+                    and envs.SGLANG_NPU_DSV41_TAIL_SKIP_COMPRESS_ROWS.get(),
+                )
+            if (
+                envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+                and self._dsv4_has_low_ratio
+                and not self.low_ratio_prefill_graph
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and getattr(fm, "dsv41_cp_kv_lens", None) is None
+                and pre_layer0_aux_streams_available(device)
+            ):
+                self._maybe_prebuild_deepinfer_index_plan(forward_batch, fm)
 
         return self.forward_metadata
 
@@ -7505,8 +7913,21 @@ class DeepseekV4AscendAttnBackend(
         fm = self.forward_metadata
         device = forward_batch.seq_lens.device
         bs = forward_batch.batch_size
-        cu = fm.actual_seq_lengths_q_pa
+        pre = getattr(fm, "_prepacked_prefill_seq", None)
+        if pre is not None and not (self._dsv4_has_c4 or self._dsv4_has_c128):
+            fm.dsv4_max_input_capacity = pre["max_cap"]
+            fm.seqused = pre["seqused"]
+            if "start_pos" in pre:
+                fm.start_pos = pre["start_pos"]
+            elif forward_batch.extend_prefix_lens is not None:
+                fm.start_pos = forward_batch.extend_prefix_lens.to(
+                    device=device, dtype=torch.int32
+                )
+            else:
+                fm.start_pos = torch.zeros(bs, dtype=torch.int32, device=device)
+            return pre["cu_q_list"], pre.get("prefix_list")
 
+        cu = fm.actual_seq_lengths_q_pa
         cu_cpu_t = getattr(fm, "actual_seq_lengths_q_pa_cpu", None)
         if cu_cpu_t is None or cu_cpu_t.numel() != cu.numel():
             cu_cpu_t = cu.cpu()
@@ -7518,7 +7939,12 @@ class DeepseekV4AscendAttnBackend(
                 default=0,
             ),
         )
-        prefix_cpu = self._extend_prefix_lens_cpu(forward_batch)
+        need_v4_prefix = self._dsv4_has_c4 or self._dsv4_has_c128
+        prefix_cpu = (
+            self._extend_prefix_lens_cpu(forward_batch)
+            if need_v4_prefix or forward_batch.extend_prefix_lens is None
+            else None
+        )
         # start_pos is each request's global chunk start. cache_mode=2 uses it
         # together with the explicit table to align history/current columns.
         if forward_batch.extend_prefix_lens is not None:

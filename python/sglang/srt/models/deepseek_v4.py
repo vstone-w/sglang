@@ -63,6 +63,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv41_pre_layer0 import (
     PRE_LAYER0_ENGRAM_STAGE,
+    PRE_LAYER0_TAIL_STAGE,
     join_pending_stage,
     optional_aux_stage,
 )
@@ -5617,14 +5618,63 @@ class DeepseekV4Model(nn.Module):
             # config on the current stream, before the layer loop forks the
             # KV/Q side streams. TBO children carry their own positions and
             # recompute per layer.
-            prime_rope_cos_sin(
-                (
-                    self.layers[i].self_attn
-                    for i in range(self.start_layer, self.end_layer)
-                ),
-                forward_batch,
-                positions,
+            tail_meta = (
+                getattr(attn_backend, "tail_forward_metadata", None)
+                if (
+                    self.late_layer_start is not None
+                    and self.hc_pre_from_prev_sublayer
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                    and not is_in_breakable_cuda_graph()
+                    and envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+                )
+                else None
             )
+            tail_obj = (
+                getattr(tail_meta, "late_layer_tail", None)
+                if tail_meta is not None
+                else None
+            )
+            if tail_obj is not None:
+                head_end = min(self.end_layer, self.late_layer_start)
+                if self.start_layer < head_end:
+                    prime_rope_cos_sin(
+                        (
+                            self.layers[i].self_attn
+                            for i in range(self.start_layer, head_end)
+                        ),
+                        forward_batch,
+                        positions,
+                    )
+                tail_begin = max(self.start_layer, self.late_layer_start)
+                if tail_begin < self.end_layer:
+                    tail_rope_stage = optional_aux_stage(
+                        envs.SGLANG_OPT_DSV41_PRE_LAYER0_MULTISTREAM.get(),
+                        PRE_LAYER0_TAIL_STAGE,
+                        positions.device,
+                    )
+                    with (
+                        tail_rope_stage
+                        if tail_rope_stage is not None
+                        else nullcontext()
+                    ):
+                        prime_rope_cos_sin(
+                            (
+                                self.layers[i].self_attn
+                                for i in range(tail_begin, self.end_layer)
+                            ),
+                            forward_batch,
+                            tail_obj.positions,
+                            merge=True,
+                        )
+            else:
+                prime_rope_cos_sin(
+                    (
+                        self.layers[i].self_attn
+                        for i in range(self.start_layer, self.end_layer)
+                    ),
+                    forward_batch,
+                    positions,
+                )
         last_pre = None
         tail = None
         if self.hc_pre_from_prev_sublayer:

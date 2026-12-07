@@ -850,9 +850,17 @@ def prefill_compress_and_project(
         setattr(fm, "_dsv41_c2_state_block_i32", state_block_idx)
 
     in_tail = getattr(fm, "late_layer_tail", None) is not None
-    host_prefix, host_extend = (
-        (None, None) if in_tail else _host_prefill_seq_pairs(forward_batch, bs_seq)
-    )
+    pre_pairs = None if in_tail else getattr(fm, "_dsv41_host_seq_pairs", None)
+    if (
+        pre_pairs is not None
+        and len(pre_pairs[0]) == bs_seq
+        and len(pre_pairs[1]) == bs_seq
+    ):
+        host_prefix, host_extend = pre_pairs
+    else:
+        host_prefix, host_extend = (
+            (None, None) if in_tail else _host_prefill_seq_pairs(forward_batch, bs_seq)
+        )
     cu_q, cu_k, cu_comp, batch_map = _c2_prefill_compress_meta(
         fm, pad, bs_seq, x.device, host_prefix, host_extend
     )

@@ -311,17 +311,32 @@ def _extract_host_seq_list(val, bs: int) -> Optional[list[int]]:
     return None
 
 
+def _index_page_size_for_ratio(pool, ratio: int, layer=None) -> int:
+    if layer is not None:
+        return int(pool.get_index_k_page_size(layer.layer_id))
+    indexer_pool = pool._indexer_pool(ratio)
+    return int(indexer_pool.index_k_page_size)
+
+
 def _prefill_plan(
-    backend, layer, pos: torch.Tensor, forward_batch, q_rows: int
+    backend,
+    layer,
+    pos: torch.Tensor,
+    forward_batch,
+    q_rows: int,
+    *,
+    fm=None,
+    ratio_override: Optional[int] = None,
 ) -> Tuple[torch.Tensor, int, torch.Tensor, list[int], torch.Tensor, torch.Tensor, bool]:
     """Build ``(load_segments, total_k, request_starts, lens_per_request, compress_lens, ke, zero_ks)``."""
-    ratio = int(layer.compress_ratio)
-    fm = backend.forward_metadata
-    plans = getattr(forward_batch, "_dsv41_deepinfer_prefill_plans", None)
+    ratio = int(layer.compress_ratio) if ratio_override is None else int(ratio_override)
+    if fm is None:
+        fm = backend.forward_metadata
+    plans = getattr(fm, "_dsv41_deepinfer_prefill_plans", None)
     if plans is None:
         plans = {}
-        forward_batch._dsv41_deepinfer_prefill_plans = plans
-    plan_key = (ratio, q_rows, int(pos.data_ptr()), id(fm))
+        setattr(fm, "_dsv41_deepinfer_prefill_plans", plans)
+    plan_key = (ratio, q_rows, int(pos.data_ptr()))
     if plan_key in plans:
         return plans[plan_key]
 
@@ -330,6 +345,22 @@ def _prefill_plan(
     seq_lens_list = _extract_host_seq_list(
         getattr(forward_batch, "seq_lens_cpu", None), bs
     )
+    if seq_lens_list is None:
+        pre_seq = getattr(fm, "_prepacked_prefill_seq", None)
+        if pre_seq is not None and pre_seq.get("prefix_list") is not None:
+            seq_lens_list = [
+                int(sp) + int(sq)
+                for sp, sq in zip(pre_seq["prefix_list"], pre_seq["seq_q_list"])
+            ]
+    if seq_lens_list is None:
+        ext_list = _extract_host_seq_list(
+            getattr(forward_batch, "extend_seq_lens_cpu", None), bs
+        )
+        pref_list = _extract_host_seq_list(
+            getattr(forward_batch, "extend_prefix_lens_cpu", None), bs
+        )
+        if ext_list is not None and pref_list is not None:
+            seq_lens_list = [int(sp) + int(sq) for sp, sq in zip(pref_list, ext_list)]
     if seq_lens_list is None:
         raw_seq = forward_batch.seq_lens[:bs]
         if isinstance(raw_seq, torch.Tensor):
@@ -359,18 +390,19 @@ def _prefill_plan(
         starts_cpu[i] = acc
         acc += lens_per_request[i]
 
-    seg_cache = getattr(forward_batch, "_dsv41_deepinfer_load_segs", None)
+    seg_cache = getattr(fm, "_dsv41_deepinfer_load_segs", None)
     if seg_cache is None:
         seg_cache = {}
-        forward_batch._dsv41_deepinfer_load_segs = seg_cache
+        setattr(fm, "_dsv41_deepinfer_load_segs", seg_cache)
     if ratio in seg_cache:
         load_segments = seg_cache[ratio]
     else:
-        page_size = int(backend.token_to_kv_pool.get_index_k_page_size(layer.layer_id))
+        page_size = _index_page_size_for_ratio(backend.token_to_kv_pool, ratio, layer)
         index_page_table = getattr(fm, f"c{ratio}_index_page_table", None)
         if index_page_table is None:
+            lid = getattr(layer, "layer_id", -1)
             raise RuntimeError(
-                f"DeepSeek-V4.1 DeepInfer prefill for layer {layer.layer_id} is "
+                f"DeepSeek-V4.1 DeepInfer prefill for layer {lid} is "
                 f"missing the c{ratio} index page table."
             )
         total_segs = sum(
@@ -409,18 +441,25 @@ def _prefill_plan(
             load_segments[:, 1:].copy_(cols123_dev)
         seg_cache[ratio] = load_segments
 
-    pos_slice = pos.reshape(-1)[:q_rows]
-    pos_i32 = (
-        pos_slice if pos_slice.dtype == torch.int32 else pos_slice.to(torch.int32)
-    )
-    if ratio == 1:
-        compress_lens = pos_i32 + 1
-    elif ratio == 2:
-        compress_lens = (pos_i32 + 1) >> 1
+    pre_unclamped = getattr(fm, "_dsv41_unclamped_cmp_lens", None)
+    pre_cmp = pre_unclamped.get(ratio) if pre_unclamped is not None else None
+    if pre_cmp is not None and int(pre_cmp.numel()) >= q_rows:
+        compress_lens = pre_cmp[:q_rows]
+        if not compress_lens.is_contiguous():
+            compress_lens = compress_lens.contiguous()
     else:
-        compress_lens = (pos_i32 + 1) // ratio
-    if not compress_lens.is_contiguous():
-        compress_lens = compress_lens.contiguous()
+        pos_slice = pos.reshape(-1)[:q_rows]
+        pos_i32 = (
+            pos_slice if pos_slice.dtype == torch.int32 else pos_slice.to(torch.int32)
+        )
+        if ratio == 1:
+            compress_lens = pos_i32 + 1
+        elif ratio == 2:
+            compress_lens = (pos_i32 + 1) >> 1
+        else:
+            compress_lens = (pos_i32 + 1) // ratio
+        if not compress_lens.is_contiguous():
+            compress_lens = compress_lens.contiguous()
 
     zero_ks = bs <= 1 or all(s == 0 for s in starts_cpu)
     if zero_ks:
@@ -462,6 +501,31 @@ def _prefill_plan(
     )
     plans[plan_key] = plan
     return plan
+
+
+def prebuild_prefill_index_plans(
+    backend,
+    pos: torch.Tensor,
+    forward_batch,
+    q_rows: int,
+    ratios: list[int] | tuple[int, ...],
+    *,
+    fm=None,
+) -> None:
+    """Prebuild ``_prefill_plan`` on an auxiliary stream before the layer loop."""
+    target_fm = backend.forward_metadata if fm is None else fm
+    for ratio in ratios:
+        if getattr(target_fm, f"c{ratio}_index_page_table", None) is None:
+            continue
+        _prefill_plan(
+            backend,
+            None,
+            pos,
+            forward_batch,
+            q_rows,
+            fm=target_fm,
+            ratio_override=int(ratio),
+        )
 
 
 def _decode_meta(backend, layer, forward_batch, rows: int):

@@ -188,14 +188,21 @@ class Dsv4NpuRoPE:
 _ROPE_MEMO_ATTR = "_dsv4_npu_rope_memo"
 
 
-def prime_rope_cos_sin(attn_modules, forward_batch, positions) -> None:
-    memo: dict = {}
+def prime_rope_cos_sin(
+    attn_modules, forward_batch, positions, *, merge: bool = False
+) -> None:
+    memo: Optional[dict] = (
+        getattr(forward_batch, _ROPE_MEMO_ATTR, None) if merge else None
+    )
+    if memo is None:
+        memo = {}
     pos_id = id(positions)
+    pos_ptr_key = (int(positions.data_ptr()), int(positions.numel()))
     for attn in attn_modules:
         freqs_cis = attn.freqs_cis
         fc_id = id(freqs_cis)
-        fwd_key = (fc_id, torch.bfloat16, False)
-        if fwd_key in memo:
+        pos_fwd_key = (fc_id, pos_id, torch.bfloat16, False)
+        if pos_fwd_key in memo:
             continue
         cos, sin = Dsv4NpuRoPE.for_freqs(
             freqs_cis, getattr(attn, "rotary_emb", None)
@@ -208,10 +215,14 @@ def prime_rope_cos_sin(attn_modules, forward_batch, positions) -> None:
             cache_dtype=torch.bfloat16,
         )
         neg_sin = -sin
-        memo[fwd_key] = (positions, cos, sin)
-        memo[(fc_id, torch.bfloat16, True)] = (positions, cos, neg_sin)
-        memo[(fc_id, pos_id, torch.bfloat16, False)] = (positions, cos, sin)
+        fwd_key = (fc_id, torch.bfloat16, False)
+        if not merge or fwd_key not in memo:
+            memo[fwd_key] = (positions, cos, sin)
+            memo[(fc_id, torch.bfloat16, True)] = (positions, cos, neg_sin)
+        memo[pos_fwd_key] = (positions, cos, sin)
         memo[(fc_id, pos_id, torch.bfloat16, True)] = (positions, cos, neg_sin)
+        memo[(fc_id, pos_ptr_key, torch.bfloat16, False)] = (positions, cos, sin)
+        memo[(fc_id, pos_ptr_key, torch.bfloat16, True)] = (positions, cos, neg_sin)
     setattr(forward_batch, _ROPE_MEMO_ATTR, memo)
 
 
@@ -231,9 +242,13 @@ def rope_cos_sin(
     )
     fc_id = id(freqs_cis)
     pos_id = id(positions)
+    pos_ptr_key = (int(positions.data_ptr()), int(positions.numel()))
     if memo is not None:
         entry = memo.get((fc_id, pos_id, dtype, inverse))
         if entry is not None and entry[0] is positions:
+            return entry[1], entry[2]
+        entry = memo.get((fc_id, pos_ptr_key, dtype, inverse))
+        if entry is not None:
             return entry[1], entry[2]
         entry = memo.get((fc_id, dtype, inverse))
         if entry is not None and entry[0] is positions:
@@ -241,10 +256,13 @@ def rope_cos_sin(
         # Reuse opposite-sign gather when the same positions (e.g. YOCO tail)
         # were already gathered earlier in this layer.
         opp = memo.get((fc_id, pos_id, dtype, not inverse))
-        if opp is not None and opp[0] is positions:
+        if opp is None or opp[0] is not positions:
+            opp = memo.get((fc_id, pos_ptr_key, dtype, not inverse))
+        if opp is not None:
             cos, opp_sin = opp[1], opp[2]
             sin = -opp_sin
             memo[(fc_id, pos_id, dtype, inverse)] = (positions, cos, sin)
+            memo[(fc_id, pos_ptr_key, dtype, inverse)] = (positions, cos, sin)
             return cos, sin
     # bf16 tables are ensured at layer init; gathering in the activation dtype
     # skips the fp32-gather + cast pair. Bit-identical values: rounding the
@@ -260,4 +278,5 @@ def rope_cos_sin(
     )
     if memo is not None:
         memo[(fc_id, pos_id, dtype, inverse)] = (positions, cos, sin)
+        memo[(fc_id, pos_ptr_key, dtype, inverse)] = (positions, cos, sin)
     return cos, sin
