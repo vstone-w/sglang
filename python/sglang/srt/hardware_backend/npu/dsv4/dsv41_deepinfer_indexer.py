@@ -168,8 +168,11 @@ def _run_compact_lens(
     if candidate_blocks.device.type == "npu":
         kernel = _cached_compact_lens_kernel(int(candidate_blocks.shape[1]), block_size)
         if kernel is not None:
-            compact_lens = torch.empty_like(valid_lens)
-            kernel(candidate_blocks, valid_lens, compact_lens)
+            valid_1d = (
+                valid_lens if valid_lens.is_contiguous() else valid_lens.contiguous()
+            )
+            compact_lens = torch.empty_like(valid_1d)
+            kernel(candidate_blocks, valid_1d, compact_lens)
             return compact_lens
     _, _, _, get_candidate_compact_lens, _ = _deepinfer_ops()
     return get_candidate_compact_lens(candidate_blocks, valid_lens, block_size)
@@ -180,7 +183,13 @@ def _run_restore_candidates_inplace(
     candidate_blocks: torch.Tensor,
     block_size: int,
 ) -> None:
-    if compact_indices.device.type == "npu":
+    if (
+        compact_indices.device.type == "npu"
+        and compact_indices.stride(1) == 1
+        and candidate_blocks.stride(1) == 1
+        and compact_indices.stride(0) % 8 == 0
+        and candidate_blocks.stride(0) % 8 == 0
+    ):
         kernel = _cached_restore_candidates_kernel(
             int(compact_indices.shape[1]),
             int(candidate_blocks.shape[1]),
@@ -259,9 +268,14 @@ def _prefill_kv(
                 .view(num_blocks, block_size, 64)
                 .view(torch.int8)
             )
+            # The combined block is ``block_size * 64`` bytes of fp4 data
+            # followed by ``block_size * 4`` bytes of scale, so the scale slice
+            # holds four bytes -- two int16 -- per token, not one. Group them
+            # into the single int32 the kernel reads (``k_sf`` above is
+            # ``[total_k, 2]`` int16 for the same reason).
             cache_sf = (
                 block_data[:, block_size * 64 :]
-                .view(num_blocks, block_size, 1)
+                .view(num_blocks, block_size, 4)
                 .view(torch.int32)
             )
             load_kernel(
@@ -513,10 +527,11 @@ def _publish_candidates(
                 device=p_sum.device,
             )
             valid_blocks_size = (num_rows + 3) // 4 * 4
+            klen_1d = klen if klen.is_contiguous() else klen.contiguous()
             valid_full = torch.empty(
-                (valid_blocks_size,), dtype=klen.dtype, device=klen.device
+                (valid_blocks_size,), dtype=klen_1d.dtype, device=klen_1d.device
             )
-            kernel(p_sum, klen, score_storage[:, :num_blocks], valid_full)
+            kernel(p_sum, klen_1d, score_storage[:, :num_blocks], valid_full)
             block_scores = score_storage
             valid_blocks = valid_full[:num_rows]
     if block_scores is None:
@@ -779,9 +794,12 @@ def decode_topk(
     cfg = _candidate_cfg(indexer)
     out_blocks = None
     if cfg is not None:
-        out_blocks = torch.full(
-            (rows, cfg[0]), -1, dtype=torch.int32, device=q_fp4.device
+        topk_blocks = cfg[0]
+        phys_blocks = (topk_blocks + 7) // 8 * 8
+        out_blocks_storage = torch.empty(
+            (rows, phys_blocks), dtype=torch.int32, device=q_fp4.device
         )
+        out_blocks = out_blocks_storage[:, :topk_blocks]
 
     q_paged = (q_fp4.unsqueeze(1), q_sf.unsqueeze(1))
     context_len = int(getattr(backend, "_dsv4_context_len", 0) or 0)
