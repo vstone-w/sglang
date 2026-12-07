@@ -29,6 +29,11 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv41PrefillGraphMetadata,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
+from sglang.srt.hardware_backend.npu.dsv4.dsv41_pre_layer0 import (
+    PRE_LAYER0_TAIL_STAGE,
+    join_pending_stage,
+    optional_aux_stage,
+)
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPURequestWindowController,
 )
@@ -3891,12 +3896,28 @@ class LowRatioCompressAscendBackendMixin:
                 DSV41_INDEX_PAGE_SIZE,
             )
 
-            index_page_table = expand_index_page_table(
-                block_tables,
-                full_page_size=int(self.page_size),
-                compress_ratio=ratio,
-                index_page_size=DSV41_INDEX_PAGE_SIZE,
-            )
+            # The full extend and its late-layer tail read the same page table,
+            # so one expansion serves both. The memo lives for a single
+            # metadata build: a graph replay rewrites `block_tables` in place,
+            # and keying on its address across steps would return a stale one.
+            # Only the sharing path has a second consumer to serve; with it off
+            # `block_tables` differs per view and the memo could never hit.
+            memo = None
+            if self._pre_layer0_share_metadata():
+                memo = self.__dict__.setdefault("_dsv41_index_table_memo", {})
+                memo_key = (id(block_tables), block_tables.data_ptr(), ratio)
+                index_page_table = memo.get(memo_key)
+            if index_page_table is None:
+                index_page_table = expand_index_page_table(
+                    block_tables,
+                    full_page_size=int(self.page_size),
+                    compress_ratio=ratio,
+                    index_page_size=DSV41_INDEX_PAGE_SIZE,
+                )
+                if memo is not None:
+                    memo[memo_key] = index_page_table
+        # Shared with the sibling view of the same batch when the page tables
+        # are shared, so no consumer may write this table in place.
         setattr(fm, f"c{ratio}_index_page_table", index_page_table)
 
     def _init_dsv41_graph_metadata(
@@ -6109,6 +6130,16 @@ class DeepseekV4AscendAttnBackend(
     def _init_extend_and_tail_metadata(
         self, forward_batch: ForwardBatch, *, for_prefill_graph_refresh: bool = False
     ) -> None:
+        # Both views of one batch share a page table, so the tail's index-page
+        # expansion can reuse the full extend's. Scope the memo to this build:
+        # a graph replay refreshes `block_tables` in place, and a stale memo
+        # keyed on its address would hand back the previous step's expansion.
+        self._dsv41_index_table_memo = {}
+        if self._pre_layer0_share_metadata():
+            self._init_full_before_tail_metadata(
+                forward_batch, for_prefill_graph_refresh=for_prefill_graph_refresh
+            )
+            return
         self.tail_forward_metadata = (
             self._build_late_layer_tail_metadata(forward_batch)
             if self.enable_decoder_swa_bounded_replay
@@ -6121,6 +6152,59 @@ class DeepseekV4AscendAttnBackend(
         # Building the tail metadata activates its request-window layout as a
         # side effect; rebind the full one before any layer's SWA prewrite.
         self._activate_request_window()
+
+    def _pre_layer0_share_metadata(self) -> bool:
+        return (
+            envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+            and envs.SGLANG_OPT_DSV41_PRE_LAYER0_SHARE_METADATA.get()
+        )
+
+    def _init_full_before_tail_metadata(
+        self, forward_batch: ForwardBatch, *, for_prefill_graph_refresh: bool
+    ) -> None:
+        """Build the full-extend metadata first and the late-layer tail last.
+
+        The tail's metadata serves Layer 40+ only, yet the class default builds
+        it first and therefore serializes ~176 more host ops (and one AICPU
+        round per attention type) in front of Layer 0. Reversing the order lets
+        the tail's kernels go to a side stream and overlap Layer 0's embedding,
+        HcPre and QKV instead of delaying it, and lets the tail reuse the full
+        view's page tables.
+        """
+        self.forward_metadata = self._build_npu_forward_metadata(
+            forward_batch, for_prefill_graph_refresh=for_prefill_graph_refresh
+        )
+        self._activate_request_window()
+        self.tail_forward_metadata = None
+        if not (
+            self.enable_decoder_swa_bounded_replay
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            return
+        self._pre_layer0_full_first = True
+        try:
+            stage = optional_aux_stage(
+                envs.SGLANG_OPT_DSV41_PRE_LAYER0_MULTISTREAM.get(),
+                PRE_LAYER0_TAIL_STAGE,
+                forward_batch.positions.device,
+            )
+            if stage is None:
+                self.tail_forward_metadata = self._build_late_layer_tail_metadata(
+                    forward_batch
+                )
+            else:
+                # Only the device work moves: the host still finishes the plan
+                # here, so the metadata object is complete when this returns and
+                # `deepseek_v4` can read its shapes before joining the stream.
+                with stage:
+                    self.tail_forward_metadata = self._build_late_layer_tail_metadata(
+                        forward_batch
+                    )
+        finally:
+            self._pre_layer0_full_first = False
+            # Building the tail activates its request-window layout as a side
+            # effect; rebind the full one before any layer's SWA prewrite.
+            self._activate_request_window()
 
     @staticmethod
     def _tail_forward_batch_view(
@@ -6244,19 +6328,39 @@ class DeepseekV4AscendAttnBackend(
             for i, (s, t) in enumerate(zip(seq_lens_cpu, tail_lens_cpu))
         ]
         # Compress-row indices address the full folded extend; remap them onto
-        # the tail rows, or the ratio metadata gathers out of bounds.
-        tail_view.encoder_swa_compress_rows = self._tail_compress_rows(
-            forward_batch.encoder_swa_compress_rows,
-            token_indices,
-            num_rows=int(forward_batch.input_ids.shape[0]),
-            extend_lens_cpu=extend_lens_cpu,
-            replay_lens_cpu=getattr(forward_batch, "encoder_swa_replay_lens_cpu", None),
-            tail_lens_cpu=tail_lens_cpu,
-        )
+        # the tail rows, or the ratio metadata gathers out of bounds. The tail
+        # runs no compressor, so when its ratio rows are skipped the remap feeds
+        # nothing: skip building it too.
+        if (
+            envs.SGLANG_NPU_DSV41_TAIL_SKIP_COMPRESS_ROWS.get()
+            and self._pre_layer0_share_metadata()
+        ):
+            tail_view.encoder_swa_compress_rows = None
+        else:
+            tail_view.encoder_swa_compress_rows = self._tail_compress_rows(
+                forward_batch.encoder_swa_compress_rows,
+                token_indices,
+                num_rows=int(forward_batch.input_ids.shape[0]),
+                extend_lens_cpu=extend_lens_cpu,
+                replay_lens_cpu=getattr(
+                    forward_batch, "encoder_swa_replay_lens_cpu", None
+                ),
+                tail_lens_cpu=tail_lens_cpu,
+            )
         saved = self.forward_metadata
+        # The page table comes from the batch's page pool, not from query rows,
+        # so the tail view of the same batch needs the identical table: reuse the
+        # full extend's instead of gathering the request rows a second time.
+        prebuilt_block_tables = (
+            getattr(saved, "block_tables", None)
+            if getattr(self, "_pre_layer0_full_first", False)
+            else None
+        )
         try:
             tail_metadata = self._build_npu_forward_metadata(
-                tail_view, win_floor=swa_replay_start
+                tail_view,
+                win_floor=swa_replay_start,
+                prebuilt_block_tables=prebuilt_block_tables,
             )
         finally:
             self.forward_metadata = saved
@@ -6285,6 +6389,13 @@ class DeepseekV4AscendAttnBackend(
             scatter_indices=scatter_indices,
         )
         tail_metadata.full_out_cache_loc = out_cache_loc
+        # The tail view is a short-lived copy; the pinned host tensors its
+        # non-blocking H2Ds read from must outlive the copies, and a side-stream
+        # build only widens that window. Hang them off the metadata the caller
+        # keeps for the forward.
+        tail_metadata._tail_pinned_host_refs = getattr(
+            tail_view, "_pinned_host_refs", None
+        )
         return tail_metadata
 
     def _prefill_graph_tail_scatter_indices(
@@ -6391,6 +6502,10 @@ class DeepseekV4AscendAttnBackend(
         return False
 
     def enter_late_layer_tail(self, forward_batch: ForwardBatch) -> tuple:
+        # The tail metadata may have been built on a side stream; this is the
+        # first consumer of its device data (Layer 40+), so join it here rather
+        # than before Layer 0 and let it overlap the head layers.
+        join_pending_stage(PRE_LAYER0_TAIL_STAGE, forward_batch.positions.device)
         tail_metadata = self.tail_forward_metadata
         assert tail_metadata is not None, "no tail metadata for this forward"
         tail = tail_metadata.late_layer_tail
@@ -6425,6 +6540,9 @@ class DeepseekV4AscendAttnBackend(
     # pristine batch, so switching here would hand it the swapped tail rows
     # instead of the full extend it must derive them from.
     def prefill_graph_enter_late_layer_tail(self, forward_batch: ForwardBatch) -> None:
+        # Same hand-off as the eager entry: the captured tail's device buffers
+        # were written on the side stream this step.
+        join_pending_stage(PRE_LAYER0_TAIL_STAGE, forward_batch.positions.device)
         self.prefill_graph_late_layer_saved = (
             self.forward_metadata,
             forward_batch.positions,
@@ -6448,8 +6566,11 @@ class DeepseekV4AscendAttnBackend(
         *,
         win_floor=None,
         for_prefill_graph_refresh: bool = False,
+        prebuilt_block_tables: Optional[torch.Tensor] = None,
     ) -> ForwardMetadata:
-        super().init_forward_metadata(forward_batch)
+        super().init_forward_metadata(
+            forward_batch, prebuilt_block_tables=prebuilt_block_tables
+        )
         fm = self.forward_metadata
 
         # V4 only: route the base class's fresh CPU mirror through the

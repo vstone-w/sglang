@@ -2289,6 +2289,39 @@ class Envs:
     # Skip it and keep the page tables the tail attention and indexers read.
     # On by default: 950 prefill is neutral within noise and curl outputs match.
     SGLANG_NPU_DSV41_TAIL_SKIP_COMPRESS_ROWS = EnvBool(True)
+    # DeepSeek-V4.1 NPU pre-layer-0 data preparation. The step between
+    # `scheduler.run_batch` and the first Layer 0 operator spends ~17 ms on the
+    # target prefill shape, of which ~15 ms is host gaps, implicit `.cpu()` /
+    # `item()` syncs and AICPU serialization rather than NPU math.
+    #
+    # Master gate for the pre-layer-0 metadata cluster below. Off by default:
+    # those pieces reorder the metadata builds and share their page tables, so
+    # they ship as one switch that can be reverted without touching code. The
+    # kernel swaps further down have their own switches and do not need this one.
+    SGLANG_OPT_DSV41_PRE_LAYER0 = EnvBool(False)
+    # Build the full-extend metadata (Layer 0's) before the late-layer tail's
+    # (Layer 40+'s), and let the tail reuse the full block tables and index page
+    # tables instead of gathering them a second time. Pure value-preserving
+    # dedup; enabled by the master gate.
+    SGLANG_OPT_DSV41_PRE_LAYER0_SHARE_METADATA = EnvBool(True)
+    # Run the tail metadata build on a persistent side stream and join it with a
+    # device event, so its kernels overlap Layer 0's embedding/HcPre/QKV work.
+    # Requires SGLANG_OPT_DSV41_PRE_LAYER0_SHARE_METADATA.
+    SGLANG_OPT_DSV41_PRE_LAYER0_MULTISTREAM = EnvBool(False)
+    # Drive the V4.1 request-window layout with the Triton kernel that already
+    # serves CUDA instead of the eager PyTorch chain (about 68 fixed ops per
+    # full/tail metadata build). Standalone: needs no other switch.
+    SGLANG_OPT_DSV41_NPU_TRITON_WINDOW_LAYOUT = EnvBool(False)
+    # Move the Engram n-gram hash step onto its own stream so it overlaps
+    # Layer 0, and join it only at the first Engram layer that reads it.
+    # Standalone: needs no other switch.
+    SGLANG_OPT_DSV41_PRE_LAYER0_ENGRAM_STREAM = EnvBool(False)
+    # EngramHasher's NPU Triton path: one kernel for the n-gram window, the
+    # compressed-vocabulary lookup and the prime/XOR hash, replacing ~15 eager
+    # aclnn launches and their [T, L, N] int64 temporaries. The history commit
+    # stays on the existing non-syncing `index_copy_`. Must stay bit-exact to
+    # the torch path.
+    SGLANG_OPT_ENGRAM_NPU_TRITON = EnvBool(False)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)

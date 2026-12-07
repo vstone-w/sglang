@@ -61,6 +61,11 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
     prime_rope_cos_sin,
     rope_cos_sin,
 )
+from sglang.srt.hardware_backend.npu.dsv4.dsv41_pre_layer0 import (
+    PRE_LAYER0_ENGRAM_STAGE,
+    join_pending_stage,
+    optional_aux_stage,
+)
 from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
 )
@@ -5010,49 +5015,78 @@ class DeepseekV4Model(nn.Module):
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
         )
-        if self.engram_hasher is not None:
-            if cp_extend:
-                # N-gram hashing needs each token's predecessors, so hash the
-                # whole prompt before selecting this CP rank's interleaved rows.
-                total = int(forward_batch.attn_cp_metadata.total_seq_lens)
-                global_input_ids = forward_batch.input_ids[:total]
-                if is_in_breakable_cuda_graph():
-                    hash_ids = self.engram_hasher.new_hash_ids(global_input_ids)
+        # The Engram hashes are pre-layer-0 work in practice: the first Engram
+        # layer is never Layer 0, so the compute stream can enter the layer loop
+        # without them and join at the first layer that indexes `hash_ids`. The
+        # join sits at that consumer, so even a Layer 0 Engram layer stays
+        # correct -- only the overlap would be lost. Running the hash (and the
+        # offload prefetch that reads it) on a side stream also keeps the ~15
+        # eager aclnn launches of that chain off the head of the forward.
+        engram_stage = (
+            optional_aux_stage(
+                envs.SGLANG_OPT_DSV41_PRE_LAYER0_ENGRAM_STREAM.get(),
+                PRE_LAYER0_ENGRAM_STAGE,
+                input_ids.device,
+            )
+            if self.engram_hasher is not None
+            and not cp_extend
+            and forward_batch.forward_mode.is_extend()
+            and not is_in_breakable_cuda_graph()
+            else None
+        )
+        engram_scope = engram_stage if engram_stage is not None else nullcontext()
+        with engram_scope:
+            if self.engram_hasher is not None:
+                if cp_extend:
+                    # N-gram hashing needs each token's predecessors, so hash the
+                    # whole prompt before selecting this CP rank's interleaved rows.
+                    total = int(forward_batch.attn_cp_metadata.total_seq_lens)
+                    global_input_ids = forward_batch.input_ids[:total]
+                    if is_in_breakable_cuda_graph():
+                        hash_ids = self.engram_hasher.new_hash_ids(global_input_ids)
+                        bcg_deepseek_v4_engram_hash_ids(
+                            self.engram_hasher, global_input_ids, hash_ids
+                        )
+                    else:
+                        hash_ids = self.engram_hasher(global_input_ids, forward_batch)
+                    parallel = get_parallel()
+                    hash_ids = hash_ids[parallel.attn_cp_rank :: parallel.attn_cp_size]
+                    pad_rows = hidden_states.shape[0] - hash_ids.shape[0]
+                    if pad_rows > 0:
+                        hash_ids = torch.cat(
+                            [
+                                hash_ids,
+                                hash_ids.new_zeros(pad_rows, *hash_ids.shape[1:]),
+                            ]
+                        )
+                elif (
+                    forward_batch.forward_mode.is_extend()
+                    and is_in_breakable_cuda_graph()
+                ):
+                    hash_ids = self.engram_hasher.new_hash_ids(input_ids)
                     bcg_deepseek_v4_engram_hash_ids(
-                        self.engram_hasher, global_input_ids, hash_ids
+                        self.engram_hasher, input_ids, hash_ids
                     )
                 else:
-                    hash_ids = self.engram_hasher(global_input_ids, forward_batch)
-                parallel = get_parallel()
-                hash_ids = hash_ids[parallel.attn_cp_rank :: parallel.attn_cp_size]
-                pad_rows = hidden_states.shape[0] - hash_ids.shape[0]
-                if pad_rows > 0:
-                    hash_ids = torch.cat(
-                        [hash_ids, hash_ids.new_zeros(pad_rows, *hash_ids.shape[1:])]
-                    )
-            elif (
-                forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
+                    hash_ids = self.engram_hasher(input_ids, forward_batch)
+            if (
+                hash_ids is not None
+                and envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.get()
+                and not is_in_breakable_cuda_graph()
             ):
-                hash_ids = self.engram_hasher.new_hash_ids(input_ids)
-                bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, hash_ids)
-            else:
-                hash_ids = self.engram_hasher(input_ids, forward_batch)
-        if (
-            hash_ids is not None
-            and envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.get()
-            and not is_in_breakable_cuda_graph()
-        ):
-            # The Engram tables are read from host DRAM through the offload pool
-            # and the lookup only needs the hash ids, which are ready before
-            # layer 0. Start every Engram layer's gather on its own stream now;
-            # the layer's forward joins it before its wkv projection and the
-            # deferred result hides under the dense layers in between.
-            for engram_layer_id in self.engram_layout.layer_ids:
-                engram = self.layers[engram_layer_id].engram
-                if engram is not None:
-                    engram.prefetch(
-                        hash_ids[:, engram.layer_hash_index], forward_batch
-                    )
+                # The Engram tables are read from host DRAM through the offload
+                # pool and the lookup only needs the hash ids, which are ready
+                # before layer 0. Start every Engram layer's gather on its own
+                # stream now; the layer's forward joins it before its wkv
+                # projection and the deferred result hides under the dense
+                # layers in between. Inside a stage this prefetch is ordered
+                # after the hash by that stage's own stream.
+                for engram_layer_id in self.engram_layout.layer_ids:
+                    engram = self.layers[engram_layer_id].engram
+                    if engram is not None:
+                        engram.prefetch(
+                            hash_ids[:, engram.layer_hash_index], forward_batch
+                        )
         tail = None
         if (
             self.late_layer_start is not None
@@ -5197,6 +5231,10 @@ class DeepseekV4Model(nn.Module):
                     input_ids_global = tail.rows(input_ids_global)
                 positions = tail.positions
                 if hash_ids is not None:
+                    # An Engram layer may sit at or past the tail boundary, and
+                    # the scatter below reads the hashes: join the side stream
+                    # here so the tail can never outrun its producer.
+                    join_pending_stage(PRE_LAYER0_ENGRAM_STAGE, input_ids.device)
                     hash_ids = tail.rows(hash_ids)
                 if use_tail_graph:
                     residual, pre, aux = self.decoder_replay_tail.run(
@@ -5238,6 +5276,11 @@ class DeepseekV4Model(nn.Module):
                     )
             engram = self.layers[i].engram
             if engram is not None:
+                # First consumer of the n-gram hashes: join the side stream that
+                # produced them. Everything up to this layer -- embedding, HcPre,
+                # Layer 0, the dense layers in between -- was enqueued and ran
+                # while the hash was still in flight.
+                join_pending_stage(PRE_LAYER0_ENGRAM_STAGE, input_ids.device)
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
                 hidden_states = engram(

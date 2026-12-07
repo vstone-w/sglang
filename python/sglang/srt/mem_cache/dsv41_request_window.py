@@ -90,6 +90,24 @@ def _first_row_offsets(
     return group, group_first, group_last
 
 
+def _triton_window_layout_applies(t: torch.Tensor) -> bool:
+    """Whether the Triton layout builder serves this device.
+
+    torch_npu aliases Tensor.is_cuda to is_npu, so the device *type* is the only
+    reliable discriminator: CUDA (minus HIP, whose Triton build is not the one
+    this kernel was tuned for) always uses it, and Ascend uses it behind its own
+    switch because the eager chain it replaces is ~68 fixed ops per metadata view.
+    """
+    device_type = t.device.type
+    if device_type == "cuda":
+        return not _is_hip
+    if device_type == "npu":
+        from sglang.srt.environ import envs
+
+        return envs.SGLANG_OPT_DSV41_NPU_TRITON_WINDOW_LAYOUT.get()
+    return False
+
+
 def window_layout(
     req,
     pos,
@@ -112,9 +130,8 @@ def window_layout(
         raise ValueError("request-window layout needs at least one query")
     if padded_rows is not None and not emit_write_loc:
         raise ValueError("padded_rows requires emit_write_loc")
-    # torch_npu aliases Tensor.is_cuda to is_npu, so select the CUDA kernel by
-    # the device type instead of the tensor flag.
-    if req.device.type == "cuda" and not _is_hip:
+    # The layout builder is device-dispatched; see _triton_window_layout_applies.
+    if _triton_window_layout_applies(req):
         from sglang.kernels.ops.kvcache.dsv41_window_layout import build_window_layout
 
         group, first, last = (
@@ -139,6 +156,7 @@ def window_layout(
                 floor=floor,
                 num_groups=num_groups,
                 padded_rows=padded_rows,
+                emit_write_loc=emit_write_loc,
             )
         )
     req = req.to(torch.int64)
