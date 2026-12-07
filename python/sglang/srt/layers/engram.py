@@ -75,6 +75,7 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
     eager_on_graph,
 )
@@ -1402,10 +1403,12 @@ def _engram_column_exchange_phase(
         return "decode"
     if (
         prefill
-        # Unified eager prefill uses the same TP-wide per-batch guards.
+        # Unified eager prefill and breakable prefill-graph breaks use the same
+        # TP-wide per-batch guards.
         and disagg.disaggregation_mode in ("prefill", "null")
         and get_spec().speculative_algorithm is None
-        and execution.graph.cuda_graph_config.prefill.backend == Backend.DISABLED
+        and execution.graph.cuda_graph_config.prefill.backend
+        in (Backend.DISABLED, Backend.BREAKABLE)
     ):
         return "prefill"
     return None
@@ -2346,12 +2349,16 @@ class Engram(nn.Module):
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
         if (
-            self.embed.staged_by_scheduler
+            (
+                self.embed.staged_by_scheduler
+                or self.embed._column_exchange_phase == "prefill"
+            )
             and forward_batch is not None
             and forward_batch.forward_mode.is_extend_without_speculative()
             and is_in_breakable_cuda_graph()
         ):
-            # Every replay stages new rows, so the lookup runs between segments.
+            # Every replay stages new rows (or exchanges live per-rank columns),
+            # so the lookup runs in one break between segments.
             emb = self.embed.new_rows(hash_ids)
             _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
         else:
@@ -2402,5 +2409,21 @@ def _bcg_engram_embed(
     engram: Engram, hash_ids: torch.Tensor, cp_all_tokens: bool, out: torch.Tensor
 ) -> None:
     # A replay builds a fresh batch; the capture-time one stages no rows.
-    forward_batch = get_tc_piecewise_forward_context().forward_batch
-    out.copy_(engram.embed_rows(hash_ids, forward_batch, cp_all_tokens))
+    graph_fb = get_tc_piecewise_forward_context().forward_batch
+    live_fb = (
+        getattr(get_attn_backend(), "prefill_graph_replay_batch", None)
+        if engram.embed._column_exchange_phase == "prefill"
+        else None
+    )
+    if live_fb is not None and not cp_all_tokens:
+        local_n = min(hash_ids.shape[0], live_fb.input_ids.shape[0])
+        if local_n > 0:
+            out[:local_n].copy_(
+                engram.embed_rows(hash_ids[:local_n], live_fb, cp_all_tokens)
+            )
+        else:
+            engram.embed_rows(hash_ids[:0], live_fb, cp_all_tokens)
+        if local_n < out.shape[0]:
+            out[local_n:].zero_()
+        return
+    out.copy_(engram.embed_rows(hash_ids, graph_fb, cp_all_tokens))

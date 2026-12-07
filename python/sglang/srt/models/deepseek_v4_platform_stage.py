@@ -125,6 +125,7 @@ class NonCudaDecoderMixin:
         super().refresh_mhc_norm_weight_cache()
         self.local_boundary = None
         self.next_boundary = None
+        self._extend_boundaries = (None, None)
 
     @cached_property
     def _can_fuse_attn_mhc(self):
@@ -177,6 +178,14 @@ class NonCudaDecoderMixin:
                     defer_all_reduce=fuse_all_reduce_mhc,
                 )
             del x
+            if (
+                _mhc_is_npu
+                and local_boundary is not None
+                and local_boundary.npu_mxfp8 is not None
+            ):
+                # Direct MXFP8 handoff writes into the shared EP SymmBuffer inside
+                # ``run_attn_post``; wait for any deferred peer reads first.
+                wait_prefill_workspace_fence()
             return mhc.run_attn_post(
                 self.attn_hc,
                 y,

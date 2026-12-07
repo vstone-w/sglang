@@ -327,7 +327,9 @@ def npu_mega_moe_handoff_of(
         return None
 
     def produce(rows: torch.Tensor):
-        return mxfp8_handoff.mega_moe_destination(mlp, rows.shape[0])
+        return mxfp8_handoff.mega_moe_destination(
+            mlp, rows.shape[0], enabled_checked=True
+        )
 
     return produce
 
@@ -335,25 +337,52 @@ def npu_mega_moe_handoff_of(
 def npu_attention_handoff_of(
     self_attn,
 ) -> Optional[Callable[[torch.Tensor], Any]]:
-    """Hand the fused DSv4.1 QKV kernel its activation rows already MXFP8."""
+    """Hand the next attention layer its activation rows already MXFP8."""
     from sglang.srt.hardware_backend.npu.dsv4 import mxfp8_handoff
+    from sglang.srt.layers.cp.utils import is_cp_active
+    from sglang.srt.model_executor.forward_context import get_attn_backend
 
     if not mxfp8_handoff.handoff_enabled():
         return None
-    if not getattr(self_attn, "use_v41f_qkv_lora", False):
+    has_qkv_lora = bool(getattr(self_attn, "use_v41f_qkv_lora", False))
+    native_fn = getattr(self_attn, "_npu_wqkv_native_mxfp8_mode", None)
+    has_native_wqkv = callable(native_fn) and native_fn() is not None
+    if not has_qkv_lora and not has_native_wqkv:
         return None
+    layer_id = getattr(self_attn, "layer_id", -1)
 
     def produce(rows: torch.Tensor):
-        if not npu_attention_handoff_ready():
+        fwd = get_forward()
+        batch = getattr(fwd, "forward_batch", None)
+        if batch is not None and is_cp_active(batch):
             return None
-        # Weights alone do not select the fused kernel: the backend drops it for
-        # a 544B MQSMLA layout, and a pair nobody reads is pure overhead.
-        from sglang.srt.model_executor.forward_context import get_attn_backend
-
-        if not getattr(get_attn_backend(), "use_dsv41_flashmla", False):
+        backend = get_attn_backend()
+        if (
+            has_qkv_lora
+            and npu_attention_handoff_ready()
+            and getattr(backend, "use_dsv41_flashmla", False)
+        ):
+            return mxfp8_handoff.attention_destination(
+                rows.shape[0], rows.shape[-1], rows.device, enabled_checked=True
+            )
+        if not has_native_wqkv:
             return None
-        return mxfp8_handoff.attention_destination(
-            rows.shape[0], rows.shape[-1], rows.device
+        late_start = getattr(backend, "_dsv41_late_layer_start", None)
+        if (
+            late_start is not None
+            and layer_id == late_start
+            and batch is not None
+            and batch.forward_mode.is_extend_without_speculative()
+            and (
+                getattr(backend, "tail_forward_metadata", None) is not None
+                or is_in_prefill_graph_scope()
+            )
+        ):
+            # ``late_layer_start`` slices ``state`` down to tail rows before
+            # running attention, so a full-chunk MXFP8 pair here would go unread.
+            return None
+        return mxfp8_handoff.native_attention_destination(
+            rows.shape[0], rows.shape[-1], rows.device, enabled_checked=True
         )
 
     return produce
@@ -396,7 +425,7 @@ def make_boundary(
 
 
 def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor):
-    if not cfg.pre_from_prev:
+    if _is_npu or not cfg.pre_from_prev:
         return False
     decode_like = forward_batch.forward_mode.is_decode() or (
         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
@@ -899,6 +928,16 @@ def _compute_triplet(
     return coefficients
 
 
+@lru_cache(maxsize=1)
+def _npu_has_mega_mhc_32sm() -> bool:
+    try:
+        import deep_gemm
+
+        return deep_gemm.get_num_sms() == 32
+    except Exception:
+        return False
+
+
 def _can_use_mega_mhc(cfg: HcConfig) -> bool:
     """Single-pass Mega-mHC boundary.
 
@@ -914,12 +953,7 @@ def _can_use_mega_mhc(cfg: HcConfig) -> bool:
             return False
         if is_batch_invariant_mode_enabled():
             return False
-        try:
-            import deep_gemm
-
-            return deep_gemm.get_num_sms() == 32
-        except Exception:
-            return False
+        return _npu_has_mega_mhc_32sm()
     if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
         return False
     if _is_hip:
@@ -1161,13 +1195,16 @@ def run_moe_post(
     collective kernel (finalize + shared add + all-reduce, quantizing ``next``'s
     input when a boundary is given); anything else is finalized here and takes
     the plain post."""
+    if not isinstance(out, MoEOutput):
+        coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
+        return _post_fusion(hc, out, residual, coefficients, next)
+
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         can_fuse_all_reduce,
     )
 
     if (
-        isinstance(out, MoEOutput)
-        and is_deferred_finalize(out.routed)
+        is_deferred_finalize(out.routed)
         # expert_weights rows are the true token count; gemm2_out is the expanded
         # [T x top_k (padded)] view and overstates the plane load by ~6x.
         and can_fuse_all_reduce(out.routed.expert_weights.shape[0], hc.cfg.hidden)
