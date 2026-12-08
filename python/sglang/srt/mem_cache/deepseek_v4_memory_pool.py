@@ -1020,6 +1020,23 @@ class ExtraHostRegion(msgspec.Struct, frozen=True, kw_only=True):
     layer_mapping: dict
 
 
+
+def _prefill_graph_is_breakable() -> bool:
+    """True when the prefill graph backend captures segments (breakable)."""
+    from sglang.srt.model_executor.cuda_graph_config import (
+        Backend,
+        Phase,
+        check_cuda_graph_backend,
+    )
+
+    return check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+
+def _is_npu_arch35() -> bool:
+    """Import-time free wrapper: the NPU package is not imported at module load."""
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    return is_npu_arch35()
+
 class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     # object.__new__ stubs (disagg wire test) skip __init__; False is the env
     # default, so the fp8 PD/HiCache refuses don't AttributeError on them.
@@ -1214,10 +1231,31 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         # Under encoder replay the target keeps SWA in a per-request window. A
         # draft without its own ring still reads the target's full-to-SWA mapping,
         # so the target then keeps its paged SWA allocator.
-        self.needs_paged_swa_allocator = not encoder_replay or (
+        # FlashMLA gathers the SWA pool by physical slot. Inside a breakable
+        # prefill graph that gather must read one buffer whose geometry is
+        # fixed before capture, which is what the request-window layout gives.
+        # Encoder replay builds a window for its own reasons; a breakable
+        # prefill graph needs one whenever FlashMLA is the attention kernel,
+        # otherwise the pool takes the MQSMLA row layout (two-byte scales) and
+        # FlashMLA is unavailable.
+        flashmla_graph_window = (
+            not encoder_replay
+            and not is_draft_worker
+            and not envs.SGLANG_NPU_DSV41_MQSMLA.get()
+            and _prefill_graph_is_breakable()
+            and _is_npu_arch35()
+            and bool(set(self.compression_ratios) & {1, 2})
+        )
+        needs_request_window = encoder_replay or flashmla_graph_window
+        if flashmla_graph_window:
+            logger.info(
+                "DSV4 SWA storage: FlashMLA under a breakable prefill graph, "
+                "building the request-window layout"
+            )
+        self.needs_paged_swa_allocator = not needs_request_window or (
             not uses_draft_swa_ring() and get_spec().speculative_algorithm is not None
         )
-        if encoder_replay and not is_draft_worker:
+        if needs_request_window and not is_draft_worker:
             self.swa_kv_pool = None
             self.unified_kv_pool = None
             (

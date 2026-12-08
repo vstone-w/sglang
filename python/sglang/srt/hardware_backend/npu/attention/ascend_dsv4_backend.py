@@ -4460,7 +4460,13 @@ class DeepseekV4AscendAttnBackend(
         )
         # The shared worker folds the replay rows into the extend; the row
         # window then rebuilds the SWA window in one forward.
-        self.folds_encoder_swa_replay = self.enable_encoder_swa_bounded_replay
+        # The layout is what the captured attention needs; the row folding
+        # is what encoder replay costs. A request window built for FlashMLA
+        # under a breakable prefill graph must not turn the folding on.
+        self.folds_encoder_swa_replay = (
+            self.enable_encoder_swa_bounded_replay
+            and get_exec().features.enable_encoder_swa_bounded_replay
+        )
         self.request_window_controller = (
             NPURequestWindowController(
                 window=self.request_window,

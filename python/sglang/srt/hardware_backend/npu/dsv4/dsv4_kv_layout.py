@@ -147,17 +147,17 @@ NPUDSV4KVLayout.COMPRESSED_RATIOS = (1, 2)
 
 
 def use_dsv41_mqsmla_kv_layout() -> bool:
-    """Choose the capture-safe layout before allocating a V4.1 A5 pool."""
+    """Whether a V4.1 A5 pool takes the legacy MQSMLA row layout.
+
+    The layout fixes the scale width at allocation (one e8m0 byte per group
+    for FlashMLA, two for MQSMLA), so it can only be decided here, once,
+    before the pool is built.
+
+    Only ``SGLANG_NPU_DSV41_MQSMLA`` selects the legacy layout. The prefill
+    graph backend is deliberately not consulted: FlashMLA runs under a
+    breakable prefill graph as well, so tying the row format to the capture
+    mode would make the two mutually exclusive for no layout reason.
+    """
     from sglang.srt.environ import envs
 
-    # Pure-prefill escape hatch: keep the legacy MQSMLA operator/layout and
-    # skip the FlashMLA prefill request-window contract entirely.
-    if envs.SGLANG_NPU_DSV41_MQSMLA.get():
-        return True
-    from sglang.srt.model_executor.cuda_graph_config import (
-        Backend,
-        Phase,
-        check_cuda_graph_backend,
-    )
-
-    return check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+    return envs.SGLANG_NPU_DSV41_MQSMLA.get()
