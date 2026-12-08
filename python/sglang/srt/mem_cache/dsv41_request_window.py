@@ -9,7 +9,7 @@ from sglang.kernels.ops.kvcache.dsv4_request_window_copy import (
     commit_packed_rows,
     copy_packed_rows,
 )
-from sglang.srt.environ import InvariantCheckLevel, envs
+from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect, resolve_level

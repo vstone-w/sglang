@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
@@ -16,7 +15,6 @@ if TYPE_CHECKING:
 
 
 _BUFFER_NAME = "ascend_ops_mega_moe"
-logger = logging.getLogger(__name__)
 
 
 class _BufferRegistration(NamedTuple):
@@ -108,15 +106,6 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
             )
         buffers[key] = _BufferRegistration(
             buffer, geometry, capacity, state.provider
-        )
-        logger.info(
-            "MegaMoE symmetric buffer registered: provider=%s rank=%d "
-            "capacity=%d num_bytes=%s geometry=%s",
-            state.provider,
-            rank,
-            capacity,
-            getattr(buffer, "num_bytes", None),
-            geometry,
         )
     else:
         buffer = registered.handle

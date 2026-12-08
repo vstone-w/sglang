@@ -10,11 +10,11 @@ import importlib.util
 import inspect
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any
 
 DEFAULT_MODEL_NAME = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
@@ -123,7 +123,9 @@ for _path in sys.path.copy():
 
 def resolve_model_path(model_name: str) -> str:
     if model_name == DEFAULT_MODEL_NAME:
-        override = os.environ.get("MODEL_PATH") or os.environ.get("DEEPINFER_HF_MODEL_DIR")
+        override = os.environ.get("MODEL_PATH") or os.environ.get(
+            "DEEPINFER_HF_MODEL_DIR"
+        )
         if override:
             model_name = override
     path = Path(model_name).expanduser()
@@ -151,7 +153,9 @@ def _ensure_valid_ascend_env() -> None:
     ]
     ascend_base = Path("/usr/local/Ascend")
     if ascend_base.is_dir():
-        candidates.extend(str(p) for p in sorted(ascend_base.glob("cann*"), reverse=True))
+        candidates.extend(
+            str(p) for p in sorted(ascend_base.glob("cann*"), reverse=True)
+        )
     for cand in candidates:
         if cand and Path(cand).is_dir():
             root = str(Path(cand).resolve()) if not Path(cand).is_symlink() else cand
@@ -164,17 +168,28 @@ def _ensure_valid_ascend_env() -> None:
 
 def _install_sitecustomize_hook(py_root_str: str) -> str:
     """生成轻量 sitecustomize.py 置顶进 PYTHONPATH，确保 Engine spawn 的所有子进程均优先加载指定 SGLang 源码并保持 bisheng 头文件环境。"""
-    work_base = Path(os.environ.get("WORK_DIR") or (Path(__file__).resolve().parent / ".work-cann930"))
+    work_base = Path(
+        os.environ.get("WORK_DIR")
+        or (Path(__file__).resolve().parent / ".work-cann930")
+    )
     hook_dir = work_base / "bench_site"
     try:
         hook_dir.mkdir(parents=True, exist_ok=True)
         sc_file = hook_dir / "sitecustomize.py"
-        if not sc_file.is_file() or sc_file.read_text(encoding="utf-8") != _SITECUSTOMIZE_CODE:
+        if (
+            not sc_file.is_file()
+            or sc_file.read_text(encoding="utf-8") != _SITECUSTOMIZE_CODE
+        ):
             sc_file.write_text(_SITECUSTOMIZE_CODE, encoding="utf-8")
     except OSError:
-        hook_dir = Path(tempfile.gettempdir()) / f"sglang-bench-site-{os.getuid() if hasattr(os, 'getuid') else 0}"
+        hook_dir = (
+            Path(tempfile.gettempdir())
+            / f"sglang-bench-site-{os.getuid() if hasattr(os, 'getuid') else 0}"
+        )
         hook_dir.mkdir(parents=True, exist_ok=True)
-        (hook_dir / "sitecustomize.py").write_text(_SITECUSTOMIZE_CODE, encoding="utf-8")
+        (hook_dir / "sitecustomize.py").write_text(
+            _SITECUSTOMIZE_CODE, encoding="utf-8"
+        )
     os.environ["SGLANG_PYTHON_ROOT"] = py_root_str
     return str(hook_dir.resolve())
 
@@ -235,12 +250,19 @@ def configure_sglang_path(sglang_path: str | None = None) -> str | None:
 def _probe_npu_engram_offload() -> tuple[bool, str]:
     """探测当前环境是否具备 NPU Engram Host Offload 所需的 memfabric_hybrid (Offload.join/synchronize)。"""
     if importlib.util.find_spec("memfabric_hybrid") is None:
-        for base in (Path("/usr/local/memfabric_hybrid"), Path("/usr/local/Ascend/memfabric_hybrid")):
+        for base in (
+            Path("/usr/local/memfabric_hybrid"),
+            Path("/usr/local/Ascend/memfabric_hybrid"),
+        ):
             if not base.is_dir():
                 continue
             for init_py in base.rglob("memfabric_hybrid/__init__.py"):
                 pkg_parent = str(init_py.parent.parent.resolve())
-                cur_pp = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p != pkg_parent]
+                cur_pp = [
+                    p
+                    for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+                    if p and p != pkg_parent
+                ]
                 os.environ["PYTHONPATH"] = os.pathsep.join([pkg_parent, *cur_pp])
                 if pkg_parent not in sys.path:
                     sys.path.insert(0, pkg_parent)
@@ -251,7 +273,9 @@ def _probe_npu_engram_offload() -> tuple[bool, str]:
 
     lib_dir = Path(spec.origin).parent / "lib"
     if lib_dir.is_dir():
-        ld_parts = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+        ld_parts = [
+            p for p in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p
+        ]
         if str(lib_dir) not in ld_parts:
             os.environ["LD_LIBRARY_PATH"] = os.pathsep.join([str(lib_dir), *ld_parts])
 
@@ -261,14 +285,20 @@ def _probe_npu_engram_offload() -> tuple[bool, str]:
         return False, f"memfabric_hybrid.offload import failed: {exc}"
 
     offload_cls = getattr(offload, "Offload", None)
-    if offload_cls is None or not (hasattr(offload_cls, "join") and hasattr(offload_cls, "synchronize")):
+    if offload_cls is None or not (
+        hasattr(offload_cls, "join") and hasattr(offload_cls, "synchronize")
+    ):
         return False, "memfabric_hybrid.offload.Offload lacks join/synchronize"
     return True, "ok"
 
 
 def _auto_configure_bisheng_cxx_env() -> None:
     """预检并锁定 DeepGEMM-Ascend bisheng C++20 JIT 头文件环境，消除内置 c++/11 与 GCC 13 <utility> 冲突。"""
-    ascend_home = os.environ.get("ASCEND_HOME_PATH") or os.environ.get("ASCEND_TOOLKIT_HOME") or ""
+    ascend_home = (
+        os.environ.get("ASCEND_HOME_PATH")
+        or os.environ.get("ASCEND_TOOLKIT_HOME")
+        or ""
+    )
     bisheng = Path(ascend_home) / "bin" / "bisheng" if ascend_home else None
     if bisheng is None or not bisheng.is_file():
         found = shutil.which("bisheng")
@@ -277,7 +307,9 @@ def _auto_configure_bisheng_cxx_env() -> None:
         return
 
     def _strip_cxx(raw: str) -> str:
-        return os.pathsep.join(p for p in raw.split(os.pathsep) if p and "/c++/" not in p)
+        return os.pathsep.join(
+            p for p in raw.split(os.pathsep) if p and "/c++/" not in p
+        )
 
     cpath_base = _strip_cxx(os.environ.get("CPATH", ""))
     cplus_base = _strip_cxx(os.environ.get("CPLUS_INCLUDE_PATH", ""))
@@ -324,7 +356,8 @@ def _auto_configure_bisheng_cxx_env() -> None:
                         "CPATH": cpath_base or None,
                         "CPLUS_INCLUDE_PATH": cplus_base or None,
                         "C_INCLUDE_PATH": cinc_base or None,
-                        "CCC_OVERRIDE_OPTIONS": "# +-nostdinc++ " + " ".join(f"+-isystem{d}" for d in dirs),
+                        "CCC_OVERRIDE_OPTIONS": "# +-nostdinc++ "
+                        + " ".join(f"+-isystem{d}" for d in dirs),
                     },
                 )
             )
@@ -335,7 +368,8 @@ def _auto_configure_bisheng_cxx_env() -> None:
                         "CPATH": _join(dirs, cpath_base),
                         "CPLUS_INCLUDE_PATH": _join(dirs, cplus_base),
                         "C_INCLUDE_PATH": cinc_base or None,
-                        "CCC_OVERRIDE_OPTIONS": "# " + " ".join(f"+-I{d}" for d in dirs),
+                        "CCC_OVERRIDE_OPTIONS": "# "
+                        + " ".join(f"+-I{d}" for d in dirs),
                     },
                 )
             )
@@ -359,17 +393,27 @@ def _auto_configure_bisheng_cxx_env() -> None:
                 target.pop(k, None)
 
     dg_spec = importlib.util.find_spec("deep_gemm")
-    dg_inc = Path(dg_spec.origin).parent / "include" if (dg_spec and dg_spec.origin) else None
+    dg_inc = (
+        Path(dg_spec.origin).parent / "include"
+        if (dg_spec and dg_spec.origin)
+        else None
+    )
     adv_api = None
     for cand_adv in (
-        Path(ascend_home) / "aarch64-linux" / "asc" / "include" / "adv_api" if ascend_home else None,
+        Path(ascend_home) / "aarch64-linux" / "asc" / "include" / "adv_api"
+        if ascend_home
+        else None,
         Path(ascend_home) / "asc" / "include" / "adv_api" if ascend_home else None,
     ):
         if cand_adv is not None and cand_adv.is_dir():
             adv_api = cand_adv
             break
 
-    if dg_inc is None or not (dg_inc / "deep_gemm" / "common.hpp").is_file() or adv_api is None:
+    if (
+        dg_inc is None
+        or not (dg_inc / "deep_gemm" / "common.hpp").is_file()
+        or adv_api is None
+    ):
         _apply_env(os.environ, candidates[0][1])
         os.environ["BENCH_BISHENG_ENV_JSON"] = json.dumps(candidates[0][1])
         return
@@ -399,11 +443,21 @@ def _auto_configure_bisheng_cxx_env() -> None:
         for label, overrides in candidates:
             env = dict(os.environ)
             _apply_env(env, overrides)
-            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace", timeout=15)
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=15,
+            )
             if proc.returncode == 0:
                 _apply_env(os.environ, overrides)
                 os.environ["BENCH_BISHENG_ENV_JSON"] = json.dumps(overrides)
-                print(f"[bisheng preflight] OK ({label}): DeepGEMM C++20 header check passed", flush=True)
+                print(
+                    f"[bisheng preflight] OK ({label}): DeepGEMM C++20 header check passed",
+                    flush=True,
+                )
                 return
             last_err = (proc.stdout + "\n" + proc.stderr).strip()
 
@@ -454,7 +508,9 @@ def setup_common_env(
         os.environ["PROFILE_ACTIVITIES"] = ",".join(profile_activities)
     os.environ["PROFILER_LEVEL"] = profiler_level
     os.environ["PROFILE_MEMORY"] = "1" if profile_memory else "0"
-    os.environ["SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS"] = "1" if force_load_balance else "0"
+    os.environ["SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS"] = (
+        "1" if force_load_balance else "0"
+    )
     os.environ["SGLANG_SIMULATE_UNIFORM_EXPERTS"] = "0"
 
 
@@ -511,9 +567,13 @@ def build_offline_throughput_argv(
     supports_deepmegamoe_unified = False
     if moe_provider in ("deepmegamoe", "deepgemm"):
         try:
-            from sglang.srt.hardware_backend.npu.moe.config import _validate_deepgemm_prefill
+            from sglang.srt.hardware_backend.npu.moe.config import (
+                _validate_deepgemm_prefill,
+            )
 
-            supports_deepmegamoe_unified = "decode" in inspect.signature(_validate_deepgemm_prefill).parameters
+            supports_deepmegamoe_unified = (
+                "decode" in inspect.signature(_validate_deepgemm_prefill).parameters
+            )
         except Exception:
             supports_deepmegamoe_unified = False
 
@@ -521,16 +581,31 @@ def build_offline_throughput_argv(
         prefill_mode = "allgather" if chunksize <= 4096 else "alltoallv"
         decode_mode, provider, mode_label = "low_latency", "cann", prefill_mode
     elif moe_provider in ("allgather", "alltoallv"):
-        prefill_mode, decode_mode, provider, mode_label = moe_provider, "low_latency", "cann", moe_provider
+        prefill_mode, decode_mode, provider, mode_label = (
+            moe_provider,
+            "low_latency",
+            "cann",
+            moe_provider,
+        )
     elif moe_provider == "cann_megamoe":
-        prefill_mode, decode_mode, provider, mode_label = "fused_op", "fused_op", "cann", "cann_megamoe"
+        prefill_mode, decode_mode, provider, mode_label = (
+            "fused_op",
+            "fused_op",
+            "cann",
+            "cann_megamoe",
+        )
     elif moe_provider in ("deepmegamoe", "deepgemm"):
         if not supports_deepmegamoe_unified:
             raise RuntimeError(
                 "Engine / offline_throughput requires unified DeepMegaMoE support "
                 "(decode='fused_op') in sglang.srt.hardware_backend.npu.moe.config"
             )
-        prefill_mode, decode_mode, provider, mode_label = "fused_op", "fused_op", "deepgemm", "deepmegamoe"
+        prefill_mode, decode_mode, provider, mode_label = (
+            "fused_op",
+            "fused_op",
+            "deepgemm",
+            "deepmegamoe",
+        )
     else:
         raise ValueError(f"Unsupported moe_provider: {moe_provider}")
 
@@ -549,12 +624,8 @@ def build_offline_throughput_argv(
     chunk_pages = (chunksize + page_size - 1) // page_size
     # steady-prefill stages exactly --prefill-num-requests per rank when given;
     # otherwise the floor applies. Slots = in-flight requests + one chunk.
-    staged_reqs = (
-        num_requests if num_requests is not None else (min_num_requests or 0)
-    )
-    per_rank_slots = max(
-        64, 2 * reqs_per_chunk + 16, staged_reqs + chunk_pages + 8
-    )
+    staged_reqs = num_requests if num_requests is not None else (min_num_requests or 0)
+    per_rank_slots = max(64, 2 * reqs_per_chunk + 16, staged_reqs + chunk_pages + 8)
     global_max_running_reqs = per_rank_slots * dp_size
 
     engine_ctx_len = max_model_len or max(135168, context_length + 16 + 4096)
@@ -564,32 +635,57 @@ def build_offline_throughput_argv(
         max_total_tokens = raw_kv if raw_kv > 0 else None
 
     base_port = int(os.environ.get("MASTER_PORT", "29500"))
-    http_port = int(os.environ.get("SGLANG_BENCH_PORT", str(30000 + (base_port % 500) * 32)))
+    http_port = int(
+        os.environ.get("SGLANG_BENCH_PORT", str(30000 + (base_port % 500) * 32))
+    )
 
     common_server_argv = [
-        "--model-path", model_path,
-        "--device", "npu",
-        "--tp-size", str(ep_size),
-        "--attn-dp-size", str(dp_size),
-        "--ep-size", str(ep_size),
-        "--port", str(http_port),
-        "--nccl-port", str(base_port),
-        "--context-length", str(engine_ctx_len),
-        "--mem-fraction-static", str(mem_fraction_static),
-        "--max-running-requests", str(global_max_running_reqs),
-        "--max-prefill-tokens", str(max(131072, context_length, chunksize)),
-        "--page-size", str(page_size),
-        "--random-seed", str(bench_seed),
-        "--attention-backend", "dsv4",
+        "--model-path",
+        model_path,
+        "--device",
+        "npu",
+        "--tp-size",
+        str(ep_size),
+        "--attn-dp-size",
+        str(dp_size),
+        "--ep-size",
+        str(ep_size),
+        "--port",
+        str(http_port),
+        "--nccl-port",
+        str(base_port),
+        "--context-length",
+        str(engine_ctx_len),
+        "--mem-fraction-static",
+        str(mem_fraction_static),
+        "--max-running-requests",
+        str(global_max_running_reqs),
+        "--max-prefill-tokens",
+        str(max(131072, context_length, chunksize)),
+        "--page-size",
+        str(page_size),
+        "--random-seed",
+        str(bench_seed),
+        "--attention-backend",
+        "dsv4",
         "--trust-remote-code",
         "--language-model-only",
-        "--json-model-override-args", '{"architectures":["DeepseekV4ForCausalLM"]}',
-        "--moe-a2a-backend", "ascend_ops",
-        "--moe-ascend-ops-config", json.dumps(moe_cfg, separators=(",", ":")),
-        "--ep-num-redundant-experts", str(num_extra_experts),
-        "--init-expert-location", "trivial",
-        "--swa-prefix-tails", "32",
-        "--gc-threshold", "100000", "1000", "1000",
+        "--json-model-override-args",
+        '{"architectures":["DeepseekV4ForCausalLM"]}',
+        "--moe-a2a-backend",
+        "ascend_ops",
+        "--moe-ascend-ops-config",
+        json.dumps(moe_cfg, separators=(",", ":")),
+        "--ep-num-redundant-experts",
+        str(num_extra_experts),
+        "--init-expert-location",
+        "trivial",
+        "--swa-prefix-tails",
+        "32",
+        "--gc-threshold",
+        "100000",
+        "1000",
+        "1000",
         "--enable-cache-report",
         "--disable-prefill-cuda-graph",
     ]
@@ -604,7 +700,9 @@ def build_offline_throughput_argv(
     common_server_argv.append("--disable-decode-cuda-graph")
     # yoco_clip controls decoder replay; encoder replay is a separate opt-in.
     common_server_argv.append(
-        "--enable-decoder-swa-bounded-replay" if yoco_clip > 0 else "--no-enable-decoder-swa-bounded-replay"
+        "--enable-decoder-swa-bounded-replay"
+        if yoco_clip > 0
+        else "--no-enable-decoder-swa-bounded-replay"
     )
     # The native encoder flag defaults off and has no --no- form.
     if enable_encoder_swa_bounded_replay:
@@ -621,7 +719,10 @@ def build_offline_throughput_argv(
                 "placement": "cpu",
                 "pool": {"store_url": f"tcp://127.0.0.1:{store_port}"},
             }
-            common_server_argv += ["--engram-config", json.dumps(pool_cfg, separators=(",", ":"))]
+            common_server_argv += [
+                "--engram-config",
+                json.dumps(pool_cfg, separators=(",", ":")),
+            ]
             effective_engram_offload = True
         else:
             print(
@@ -633,11 +734,19 @@ def build_offline_throughput_argv(
     if effective_eplb:
         common_server_argv += ["--enable-eplb", "--ep-dispatch-algorithm", "dynamic"]
         if eplb_rebalance_iters is not None:
-            common_server_argv += ["--eplb-rebalance-num-iterations", str(eplb_rebalance_iters)]
+            common_server_argv += [
+                "--eplb-rebalance-num-iterations",
+                str(eplb_rebalance_iters),
+            ]
     else:
         common_server_argv += ["--ep-dispatch-algorithm", "static"]
 
-    for k in ("SGLANG_ENABLE_SPEC_V2", "SGLANG_RAGGED_VERIFY_MODE", "SGLANG_SIMULATE_ACC_LEN", "SGLANG_SIMULATE_ACC_METHOD"):
+    for k in (
+        "SGLANG_ENABLE_SPEC_V2",
+        "SGLANG_RAGGED_VERIFY_MODE",
+        "SGLANG_SIMULATE_ACC_LEN",
+        "SGLANG_SIMULATE_ACC_METHOD",
+    ):
         os.environ.pop(k, None)
 
     if numa := os.environ.get("NUMA_NODES", "").strip():
@@ -648,12 +757,18 @@ def build_offline_throughput_argv(
     argv = [
         "steady-prefill",
         *common_server_argv,
-        "--prefill-batch-size", str(chunksize),
-        "--input-len", str(context_length),
-        "--suffix-len", str(non_cached_tokens),
-        "--min-num-requests", str(prefill_floor),
-        "--bench-seed", str(bench_seed),
-        "--run-dir", str(run_dir.resolve()),
+        "--prefill-batch-size",
+        str(chunksize),
+        "--input-len",
+        str(context_length),
+        "--suffix-len",
+        str(non_cached_tokens),
+        "--min-num-requests",
+        str(prefill_floor),
+        "--bench-seed",
+        str(bench_seed),
+        "--run-dir",
+        str(run_dir.resolve()),
     ]
     if num_requests is not None:
         argv += ["--prefill-num-requests", str(num_requests)]
@@ -665,9 +780,12 @@ def build_offline_throughput_argv(
         argv.append("--no-stage-requests")
     if profile_steps > 0:
         argv += [
-            "--bench-profile-steps", str(profile_steps),
-            "--bench-profile-dp-rank", str(profile_dp_rank),
-            "--bench-profile-ranks", profile_ranks_str,
+            "--bench-profile-steps",
+            str(profile_steps),
+            "--bench-profile-dp-rank",
+            str(profile_dp_rank),
+            "--bench-profile-ranks",
+            profile_ranks_str,
         ]
         if profile_activities:
             argv += ["--profile-activities", *(a.upper() for a in profile_activities)]
@@ -687,7 +805,8 @@ def build_offline_throughput_argv(
         "effective_engram_offload": effective_engram_offload,
         "effective_deepmegamoe": effective_deepmegamoe,
         "enable_dp_attention": dp_size > 1,
-        "enable_encoder_swa_bounded_replay": "--enable-encoder-swa-bounded-replay" in argv,
+        "enable_encoder_swa_bounded_replay": "--enable-encoder-swa-bounded-replay"
+        in argv,
         "offline_argv": argv,
     }
     return argv, meta

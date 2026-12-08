@@ -68,7 +68,9 @@ def inv_rope_mxfp8_quant_tl(
     ub_limit = tile_kernels.get_max_ub_per_vector_core(use_simt=False)
     max_ub_stages = ub_limit // version_bytes
     num_stages = min(4, max_ub_stages)
-    assert 1 <= num_stages <= max_ub_stages, "pipeline allocation exceeds SIMD UB budget"
+    assert 1 <= num_stages <= max_ub_stages, (
+        "pipeline allocation exceeds SIMD UB budget"
+    )
 
     num_tokens = T.dynamic("num_tokens")
     seqlen_ro = T.dynamic("seqlen_ro")
@@ -85,7 +87,9 @@ def inv_rope_mxfp8_quant_tl(
             T.bfloat16,
         ),
         positions: T.Tensor((num_tokens,), positions_dtype),
-        cossin: T.StridedTensor((seqlen_ro, rotary_dim), (cos_sin_stride, 1), T.float32),
+        cossin: T.StridedTensor(
+            (seqlen_ro, rotary_dim), (cos_sin_stride, 1), T.float32
+        ),
         out_fp8: T.Tensor((num_tokens, num_heads, head_dim), T.float8_e4m3fn),
         out_sf: T.Tensor((total_sf_rows, sf_cols), T.uint8),
     ) -> None:
@@ -94,8 +98,12 @@ def inv_rope_mxfp8_quant_tl(
             out_ub = T.alloc_shared((tokens_per_tile, head_dim), T.float8_e4m3fn)
             cossin_ub = T.alloc_shared((tokens_per_tile, rotary_dim), T.float32)
             pos_ub = T.alloc_shared((tokens_per_tile,), positions_dtype)
-            sf_tr_flat = T.alloc_shared((sf_words_per_head * tokens_per_tile,), T.uint16)
-            sf_tr_u8 = T.view(sf_tr_flat, (sf_words_per_head, tokens_per_tile * 2), T.uint8)
+            sf_tr_flat = T.alloc_shared(
+                (sf_words_per_head * tokens_per_tile,), T.uint16
+            )
+            sf_tr_u8 = T.view(
+                sf_tr_flat, (sf_words_per_head, tokens_per_tile * 2), T.uint8
+            )
             T.annotate_buffer_versions(
                 {
                     x_ub: num_stages,
@@ -126,7 +134,11 @@ def inv_rope_mxfp8_quant_tl(
                     if r < active_t:
                         if pos_ub[r] != first_pos + r:
                             contig_pos = 0
-                        T.copy(x[t_start + r, h, :], x_ub[r, :], l2_cache_ctrl="NOTALLOC_KEEP")
+                        T.copy(
+                            x[t_start + r, h, :],
+                            x_ub[r, :],
+                            l2_cache_ctrl="NOTALLOC_KEEP",
+                        )
                 if contig_pos != 0:
                     T.copy(
                         cossin[first_pos : first_pos + active_t, :rotary_dim],
@@ -136,7 +148,9 @@ def inv_rope_mxfp8_quant_tl(
                     for r in T.serial(tokens_per_tile):
                         if r < active_t:
                             p_idx = pos_ub[r]
-                            T.copy(cossin[p_idx, :rotary_dim], cossin_ub[r, :rotary_dim])
+                            T.copy(
+                                cossin[p_idx, :rotary_dim], cossin_ub[r, :rotary_dim]
+                            )
 
                 with T.SimdVF():
                     lane_i32 = S.vci(0, T.int32)
@@ -147,7 +161,9 @@ def inv_rope_mxfp8_quant_tl(
                     angle_sin = S.vadds(angle, 32)
                     low_nope_mask = S.pset(32, "PAT_VL32")
 
-                    sf_dense_indices = S.vand(lane, S.vdup(vl_b16 // group_size - 1, T.uint32))
+                    sf_dense_indices = S.vand(
+                        lane, S.vdup(vl_b16 // group_size - 1, T.uint32)
+                    )
                     sf_scale_indices = S.vshls(sf_dense_indices, 1)
                     sf_chunk_ids = S.vshrs(lane, sf_chunk_shift)
 

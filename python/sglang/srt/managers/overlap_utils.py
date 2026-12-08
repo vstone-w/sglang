@@ -808,7 +808,9 @@ class FutureMap:
             return
         if self.spec_algo.is_ngram():
             self._maybe_init_ngram_bufs(payload)
-            _scatter_rows_inplace(self.accept_tokens_buf, indices, payload.accept_tokens)
+            _scatter_rows_inplace(
+                self.accept_tokens_buf, indices, payload.accept_tokens
+            )
             _scatter_rows_inplace(self.accept_lens_buf, indices, payload.accept_lens)
             return
         self._maybe_init_forward_bufs(payload)
@@ -817,9 +819,7 @@ class FutureMap:
         if relay is not None and payload.bonus_tokens is relay.published_bonus:
             relay.published_bonus = None
         else:
-            _scatter_rows_inplace(
-                self.output_tokens_buf, indices, payload.bonus_tokens
-            )
+            _scatter_rows_inplace(self.output_tokens_buf, indices, payload.bonus_tokens)
 
         # Staging transitions refresh only the bonus token. Preserve top-k and
         # hidden state already published by the preceding target forward.

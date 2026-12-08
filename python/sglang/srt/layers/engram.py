@@ -22,6 +22,8 @@ from typing import Optional, Protocol
 import msgspec
 import numpy as np
 import torch
+from torch import nn
+
 from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
 from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
 from sglang.kernels.ops.embeddings.engram_gather import (
@@ -95,7 +97,6 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
-from torch import nn
 
 logger = logging.getLogger(__name__)
 
@@ -974,6 +975,7 @@ class _PeerShards:
         if self.ready:
             return
         import torch.distributed as dist
+
         from sglang.srt.utils.cuda_vmm_utils import (
             exchange_shareable_handles,
             import_and_map_alloc,

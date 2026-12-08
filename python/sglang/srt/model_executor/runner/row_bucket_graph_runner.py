@@ -67,31 +67,6 @@ def _device_free_bytes() -> Optional[int]:
     return None if mem_get_info is None else int(mem_get_info()[0])
 
 
-def _log_npu_graph_memory(label: str, rows: int, phase: str) -> None:
-    """Separate graph/allocator retention from memory outside torch's allocator."""
-    if is_cuda():
-        return
-    device_module = get_device_module()
-    mem_get_info = getattr(device_module, "mem_get_info", None)
-    if mem_get_info is None:
-        return
-    free, total = mem_get_info()
-    allocated = device_module.memory_allocated()
-    reserved = device_module.memory_reserved()
-    mib = 1 << 20
-    logger.info(
-        "%s: HBM rows=%d phase=%s allocated=%.1f MiB reserved=%.1f MiB "
-        "free=%.1f MiB outside_torch_reserved=%.1f MiB",
-        label,
-        rows,
-        phase,
-        allocated / mib,
-        reserved / mib,
-        free / mib,
-        (total - free - reserved) / mib,
-    )
-
-
 class _Graph:
     __slots__ = (
         "graph",
@@ -182,7 +157,9 @@ class RowBucketGraphRunner:
         rows = self.bucket_rows(num_rows if bucket_from is None else bucket_from)
         assert rows is not None, (num_rows, bucket_from)
         if exact_bucket and rows != num_rows:
-            raise ValueError(f"A graph with exact metadata requires {num_rows} rows, got {rows}")
+            raise ValueError(
+                f"A graph with exact metadata requires {num_rows} rows, got {rows}"
+            )
         if global_num_rows is not None:
             assert 0 <= global_num_rows <= rows, (global_num_rows, rows)
         # Inputs of one shape share their static buffers across keys.
@@ -379,7 +356,6 @@ class RowBucketGraphRunner:
         tp_group = get_parallel().tp_group
         graph = BreakableCUDAGraph()
         if not is_cuda():
-            _log_npu_graph_memory(self.label, rows, "before_warmup_trim")
             # Free the main stream's idle eager blocks before warming up on the
             # dedicated capture stream, which cannot share stream-local caches.
             device_module.synchronize()
@@ -395,9 +371,7 @@ class RowBucketGraphRunner:
                 # ordinary allocator cache. The graph pool cannot reuse those
                 # idle blocks. Release them once, before starting ACLGraph.
                 device_module.synchronize()
-                _log_npu_graph_memory(self.label, rows, "after_warmup_before_trim")
                 device_module.empty_cache()
-            _log_npu_graph_memory(self.label, rows, "before_capture")
             with (
                 graph_pool_capture_scope(),
                 BreakableCUDAGraphCapture(
@@ -415,7 +389,6 @@ class RowBucketGraphRunner:
             # Eager breaks inside BreakableCUDAGraphCapture allocate on ctx.stream;
             # release those stream-pinned cached blocks back to the driver now.
             device_module.empty_cache()
-            _log_npu_graph_memory(self.label, rows, "after_capture_trim")
         attn_backend = get_attn_backend()
         retained_fm = (
             attn_backend.forward_metadata

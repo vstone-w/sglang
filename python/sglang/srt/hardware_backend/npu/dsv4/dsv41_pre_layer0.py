@@ -1,32 +1,9 @@
-"""Side streams for the DeepSeek-V4.1 pre-layer-0 data preparation stage.
+"""Overlap V4.1 metadata and Engram hashes with the first model layers.
 
-``model_runner`` calls ``attn_backend.init_forward_metadata(forward_batch)`` and
-then ``model.forward(...)``, both on the compute stream.  Everything the backend
-builds in that window is therefore serialized in front of Layer 0's first
-operator, and host time there is NPU idle time: on the target shape the stage
-takes ~17 ms, of which ~15 ms is host gaps, implicit ``.cpu()``/``item()`` syncs
-and AICPU serialization rather than NPU math.
-
-Two of the stages are not read by Layer 0 at all:
-
-* the late-layer (YOCO) tail metadata, first read from ``late_layer_start``
-  (Layer 40+), and
-* the Engram n-gram hashes, first read by the first Engram layer.
-
-This module owns one persistent side stream per stage plus the event that hands
-the result back to the compute stream.  A stage is joined with ``wait_event``,
-never with ``synchronize``/``wait_stream`` on the host side, so the compute
-stream keeps making progress until the consumer's own kernels are enqueued.
-
-Lifetime rule for the tensors a stage allocates: they are allocated on the
-stage's stream, while their consumers read them on the compute stream (and may
-drop Python references before the compute stream finishes on device). Call
-``record_tensors_on_stream(result, compute_stream)`` when handing stage outputs
-back so ``NPUCachingAllocator`` (including ``expandable_segments``) waits for
-both streams before reclaiming blocks. The tail stage is joined when the late
-layers start, and the Engram stage at the first Engram layer. A stage whose
-build produces nothing to consume (a full-extend fallback) is not joined, and
-its pending event is simply replaced by the next launch.
+Compress and tail metadata share a persistent side stream; Engram uses another.
+Each stage records its own event, joined on the compute stream at its first
+consumer. Call ``record_tensors_on_stream(result, compute_stream)`` at handoff
+so the allocator retains side-stream outputs until their consumers finish.
 """
 
 from typing import Any, Dict, Optional, Tuple
@@ -35,16 +12,11 @@ import torch
 
 from sglang.srt.utils import is_npu
 
-# Stage names. One persistent stream each, so the stages do not serialize each
-# other; compressed metadata is not needed until the first ratio>0 layer (L02),
-# the late-layer tail not until Layer 20+, and Engram hashes not until L01+.
 PRE_LAYER0_COMPRESS_STAGE = "dsv41_compress_metadata"
 PRE_LAYER0_TAIL_STAGE = "dsv41_tail_metadata"
 PRE_LAYER0_ENGRAM_STAGE = "dsv41_engram_hash"
 
-# (stage name, device index) -> persistent stream, and the completion event of
-# the most recent launch. One stream per stage so the stages do not serialize
-# each other, and one per device for PP/DP ranks that share a process.
+# Persistent streams and per-stage completion events, keyed by stage and device.
 _STREAMS: Dict[Tuple[str, int], "torch.npu.Stream"] = {}
 _PENDING: Dict[Tuple[str, int], "torch.npu.Event"] = {}
 
@@ -87,9 +59,7 @@ def _stream_key(name: str, device: torch.device) -> Tuple[str, int]:
     # PRE_LAYER0_TAIL_STAGE runs strictly after PRE_LAYER0_COMPRESS_STAGE and is
     # not consumed until Layer 20+; sharing one side stream merges their
     # torch_npu ExpandableSegment pools while keeping per-stage events separate.
-    stream_name = (
-        PRE_LAYER0_COMPRESS_STAGE if name == PRE_LAYER0_TAIL_STAGE else name
-    )
+    stream_name = PRE_LAYER0_COMPRESS_STAGE if name == PRE_LAYER0_TAIL_STAGE else name
     return _key(stream_name, device)
 
 

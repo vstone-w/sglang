@@ -779,13 +779,6 @@ class Envs:
     # ===================================================================
     # Process a prefill step's result before scheduling the next step, for TTFT.
     SGLANG_DISABLE_OVERLAP_AFTER_PREFILL = EnvBool(False)
-    # Skip the host wait on a prefill result's D2H when the copy has
-    # already landed. A 2k prefill step blocks ~20 ms in
-    # `copy_done.synchronize()` between batches; if the event is usually
-    # ready by then, polling first removes that wait without changing
-    # what the result carries. Off by default: it is a measurement knob
-    # until the skip rate is known on hardware.
-    SGLANG_OPT_NONBLOCKING_PREFILL_RESULT_SYNC = EnvBool(False)
     # Force delay_sample_func for all overlap decode (not just grammar mode),
     # allowing CPU result processing to overlap with subsequent forward computation
     # and reducing the impact of sampling overhead on the critical path.
@@ -2292,11 +2285,6 @@ class Envs:
     SGLANG_NPU_EXPERIMENT_PREFILL_NATIVE_WQKV_REUSE = EnvBool(False)
     SGLANG_NPU_EXPERIMENT_DEEPGEMM_PREFILL_TILING = EnvBool(False)
     SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE = EnvBool(False)
-    # Join the MegaMoE prefill workspace fence on the device instead of the
-    # host: enqueue the cross-rank barrier on the current stream so the next
-    # writer queues behind it, instead of blocking the CPU on
-    # event.synchronize() + a synchronous all-reduce once per prefill step.
-    SGLANG_NPU_DEVICE_SIDE_MOE_FENCE = EnvBool(True)
     SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE = EnvBool(False)
     # Start NPU MemFabric Engram host-table lookups on a side stream before
     # layer 0. Off by default: pre-staging every Engram layer holds extra HBM
@@ -2380,15 +2368,8 @@ class Envs:
     # Skip it and keep the page tables the tail attention and indexers read.
     # On by default: 950 prefill is neutral within noise and curl outputs match.
     SGLANG_NPU_DSV41_TAIL_SKIP_COMPRESS_ROWS = EnvBool(True)
-    # DeepSeek-V4.1 NPU pre-layer-0 data preparation. The step between
-    # `scheduler.run_batch` and the first Layer 0 operator spends ~17 ms on the
-    # target prefill shape, of which ~15 ms is host gaps, implicit `.cpu()` /
-    # `item()` syncs and AICPU serialization rather than NPU math.
-    #
-    # Master gate for the pre-layer-0 metadata cluster below. Off by default:
-    # those pieces reorder the metadata builds and share their page tables, so
-    # they ship as one switch that can be reverted without touching code. The
-    # kernel swaps further down have their own switches and do not need this one.
+    # Reorder pre-layer-0 metadata builds and share their page tables.
+    # Enabled by default on NPU; standalone kernel switches follow below.
     SGLANG_OPT_DSV41_PRE_LAYER0 = EnvBool(_default_npu)
     # Build the full-extend metadata (Layer 0's) before the late-layer tail's
     # (Layer 40+'s), and let the tail reuse the full block tables and index page
@@ -2416,9 +2397,6 @@ class Envs:
     # F2: ratio-1/2 compressed row compaction from a closed-form per-request
     # offset, replacing the global cumsum + scatter_add_ stable compaction.
     SGLANG_OPT_DSV41_FUSED_LOW_RATIO_ROWS = EnvBool(True)
-    # EngramHasher's NPU Triton path: fused window/vocab-map/XOR-prime hash plus
-    # extend history commit kernel. Must stay bit-exact to the torch path.
-    SGLANG_OPT_ENGRAM_NPU_TRITON = EnvBool(_default_npu)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)

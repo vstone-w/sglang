@@ -155,7 +155,9 @@ class _Dsv4PrefillGraphMetadataBase(abc.ABC):
         return state
 
     @classmethod
-    def _allocate_buffers(cls, *, backend, seed, num_tokens, max_reqs=MAX_PREFILL_GRAPH_REQS):
+    def _allocate_buffers(
+        cls, *, backend, seed, num_tokens, max_reqs=MAX_PREFILL_GRAPH_REQS
+    ):
         state = cls()
         state.metadata = seed
         state.num_tokens = num_tokens
@@ -834,9 +836,8 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                 )
         # The floor is the bounded-replay lower bound on each window start.
         _copy_1d(self.win_floor, getattr(live, "dsv41_win_floor", None))
-        if (
-            self.positions_token.device.type == "npu"
-            and all(r in (1, 2) for r in self.ratios)
+        if self.positions_token.device.type == "npu" and all(
+            r in (1, 2) for r in self.ratios
         ):
             from sglang.srt.hardware_backend.npu.dsv4.dsv41_pre_layer0_triton import (
                 fill_window_and_cmp_lengths_npu,

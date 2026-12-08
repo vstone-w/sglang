@@ -1729,11 +1729,7 @@ class LowRatioCompressAscendBackendMixin:
             # before compressor / DeepSelect allocates new workspace.
             for _gkey in [k for k in self._dsv41_prefill_gather if k[0] == ratio_int]:
                 del self._dsv41_prefill_gather[_gkey]
-        if (
-            run_compressor
-            and layer.compressor is not None
-            and not is_capturing
-        ):
+        if run_compressor and layer.compressor is not None and not is_capturing:
             loaded_kv = getattr(forward_batch, "_dsv41_deepinfer_loaded_kv", None)
             if loaded_kv:
                 for _lkey in [k for k in loaded_kv if k[0] == ratio_int]:
@@ -1751,17 +1747,23 @@ class LowRatioCompressAscendBackendMixin:
             if getattr(layer.indexer, "is_candidate_source", False):
                 if hasattr(fm, "dsv41_candidate_blocks"):
                     fm.dsv41_candidate_blocks = None
-                sparse_meta = getattr(forward_batch, "_dsv41_deepinfer_sparse_meta", None)
+                sparse_meta = getattr(
+                    forward_batch, "_dsv41_deepinfer_sparse_meta", None
+                )
                 if sparse_meta:
                     sparse_meta.clear()
         if run_compressor and layer.compressor is not None:
-            latent, index_weights = self._low_ratio_compress_with_optional_index_weights(
-                layer,
-                x,
-                pos,
-                forward_batch,
-                need_latent=need_latent,
-                compute_index_weights=bool(run_indexer and layer.indexer is not None),
+            latent, index_weights = (
+                self._low_ratio_compress_with_optional_index_weights(
+                    layer,
+                    x,
+                    pos,
+                    forward_batch,
+                    need_latent=need_latent,
+                    compute_index_weights=bool(
+                        run_indexer and layer.indexer is not None
+                    ),
+                )
             )
         if run_indexer and layer.indexer is not None:
             # latent may be None here: the index step checks it (a tail layer
@@ -1860,9 +1862,7 @@ class LowRatioCompressAscendBackendMixin:
                     ratio_int = int(layer.compress_ratio)
                     for _lkey in [k for k in loaded_kv if k[0] == ratio_int]:
                         del loaded_kv[_lkey]
-            need_tail_latent = bool(
-                layer.indexer is not None and layer.indexer.owns_k
-            )
+            need_tail_latent = bool(layer.indexer is not None and layer.indexer.owns_k)
             latent = self._low_ratio_compress(
                 layer, x, positions, forward_batch, need_latent=need_tail_latent
             )
@@ -1990,11 +1990,11 @@ class LowRatioCompressAscendBackendMixin:
                 "the compress-loc builder has not been run for this mode yet."
             )
         pos_cmp = getattr(fm, f"positions_cmp_padding_c{ratio}")
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
         from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
             is_dsv41_eager_prefill,
             prefill_fused_compress_epilogue,
         )
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
         freqs_cis = layer.freqs_cis
         rope_dim = freqs_cis.shape[-1] * 2
@@ -2102,9 +2102,7 @@ class LowRatioCompressAscendBackendMixin:
 
             mode = getattr(forward_batch, "forward_mode", None)
             is_prefill = (
-                mode is not None
-                and mode.is_extend()
-                and not mode.is_target_verify()
+                mode is not None and mode.is_extend() and not mode.is_target_verify()
             )
             topk_fn = prefill_topk if is_prefill else decode_topk
             q_rows = int((index_q_b if index_q_b is not None else q_lora).shape[0])
@@ -2209,9 +2207,7 @@ class LowRatioCompressAscendBackendMixin:
         # those extra rows are dead (zero length).
         m = int(lengths.shape[0])
         if m < t:
-            lengths = torch.cat(
-                (lengths, lengths.new_zeros((t - m, 1)))
-            )
+            lengths = torch.cat((lengths, lengths.new_zeros((t - m, 1))))
         elif m > t:
             lengths = lengths[:t]
         lengths = lengths.reshape(t, 1).to(torch.int32).contiguous()
@@ -2268,12 +2264,12 @@ class LowRatioCompressAscendBackendMixin:
                 f"DeepSeek-V4.1 index K for layer {layer.layer_id} has no "
                 f"positions_cmp_padding_c{ratio} metadata."
             )
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+            use_deepinfer_index_k,
+        )
         from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
             is_dsv41_eager_prefill,
             prefill_fused_index_k_store,
-        )
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
-            use_deepinfer_index_k,
         )
 
         if (
@@ -3112,7 +3108,9 @@ class LowRatioCompressAscendBackendMixin:
         buf = self._dsv41_zero_cmp_len_buf
         if buf is None or buf.device != win_lengths.device or buf.shape[0] < n:
             cap = max(8192, 1 << (max(1, n) - 1).bit_length())
-            buf = torch.zeros((cap, 1), dtype=win_lengths.dtype, device=win_lengths.device)
+            buf = torch.zeros(
+                (cap, 1), dtype=win_lengths.dtype, device=win_lengths.device
+            )
             self._dsv41_zero_cmp_len_buf = buf
         return buf[:n]
 
@@ -3438,7 +3436,9 @@ class LowRatioCompressAscendBackendMixin:
         pool = self.token_to_kv_pool
         if not is_npu_arch35():
             metadata = fm.kernel_metadata.get(
-                "win_metadata" if compress_ratio == 0 else f"c{compress_ratio}a_metadata"
+                "win_metadata"
+                if compress_ratio == 0
+                else f"c{compress_ratio}a_metadata"
             )
             if metadata is None:
                 raise RuntimeError(
@@ -3655,9 +3655,9 @@ class LowRatioCompressAscendBackendMixin:
                     "must run before this layer."
                 )
             extra_kwargs = dict(
-                extra_k_cache=pool.get_compress_buffer(
-                    layer.layer_id, False
-                ).view(torch.uint8),
+                extra_k_cache=pool.get_compress_buffer(layer.layer_id, False).view(
+                    torch.uint8
+                ),
                 extra_indices=topk[:t].view(-1, 1, topk.shape[-1]),
                 extra_topk_length=getattr(
                     fm, f"dsv41_cmp_topk_length_c{compress_ratio}"
@@ -3673,7 +3673,9 @@ class LowRatioCompressAscendBackendMixin:
                 k_cache=pool.get_swa_buffer(layer.layer_id).view(torch.uint8),
                 indices=win_indices,
                 topk_length=win_lengths.reshape(-1),
-                positions=getattr(layer, "_v41f_positions", forward_batch.positions)[:t],
+                positions=getattr(layer, "_v41f_positions", forward_batch.positions)[
+                    :t
+                ],
                 cos_sin_cache=layer._v41f_cos_sin,
                 sinks=self._dsv41_attention_sinks(
                     attn_sink, q.device, int(self._dsv4_q_head_num)
@@ -3761,18 +3763,22 @@ class LowRatioCompressAscendBackendMixin:
             win_arange = torch.arange(
                 win_pages, dtype=torch.int64, device=attention_q.device
             ).unsqueeze(1)
-            win_segments = torch.cat(
-                (
-                    win_arange,
-                    torch.zeros_like(win_arange),
-                    torch.minimum(
-                        torch.full_like(win_arange, page),
-                        torch.full_like(win_arange, win_size) - win_arange * page,
+            win_segments = (
+                torch.cat(
+                    (
+                        win_arange,
+                        torch.zeros_like(win_arange),
+                        torch.minimum(
+                            torch.full_like(win_arange, page),
+                            torch.full_like(win_arange, win_size) - win_arange * page,
+                        ),
+                        win_arange * page,
                     ),
-                    win_arange * page,
-                ),
-                dim=1,
-            ).to(torch.int32).contiguous()
+                    dim=1,
+                )
+                .to(torch.int32)
+                .contiguous()
+            )
             setattr(fm, "_dsv41_win_segments_memo", ((win_size, page), win_segments))
 
         win_index_src = fm.dsv41_win_sparse_indices
@@ -3819,9 +3825,9 @@ class LowRatioCompressAscendBackendMixin:
                     cached["t"] = t
                     cached["kv_index"] = kv_index
             else:
-                cmp_cache = pool.get_compress_buffer(
-                    layer.layer_id, False
-                ).view(torch.uint8)
+                cmp_cache = pool.get_compress_buffer(layer.layer_id, False).view(
+                    torch.uint8
+                )
                 cmp_rows = int(cmp_cache.shape[0]) * int(cmp_cache.shape[1])
                 scratch = self._dsv41_dedup_scratch.get(compress_ratio)
                 if scratch is None or scratch.numel() < cmp_rows:
@@ -3837,9 +3843,7 @@ class LowRatioCompressAscendBackendMixin:
                     device=attention_q.device,
                 )
                 if cmp_size:
-                    segments = segments_from_sorted(
-                        unique, int(cmp_cache.shape[1])
-                    )
+                    segments = segments_from_sorted(unique, int(cmp_cache.shape[1]))
                     load_paged_kv_cache(
                         cmp_cache,
                         segments,
@@ -4057,7 +4061,9 @@ class LowRatioCompressAscendBackendMixin:
         if isinstance(values, (list, tuple)):
             return [int(v) for v in values[:bs]] if len(values) >= bs else None
         if isinstance(values, torch.Tensor) and values.device.type == "cpu":
-            return [int(v) for v in values[:bs].tolist()] if values.numel() >= bs else None
+            return (
+                [int(v) for v in values[:bs].tolist()] if values.numel() >= bs else None
+            )
         return None
 
     def _try_pack_prefill_seq_metadata(
@@ -4169,7 +4175,9 @@ class LowRatioCompressAscendBackendMixin:
 
         active_ratios = self._active_dsv41_attn_low_ratios(forward_batch)
         q_rows = self._dsv41_query_row_count(forward_batch)
-        rows = int(pos.numel()) if q_rows is None else min(int(pos.numel()), int(q_rows))
+        rows = (
+            int(pos.numel()) if q_rows is None else min(int(pos.numel()), int(q_rows))
+        )
         if rows > 0 and active_ratios:
             prebuild_prefill_index_plans(
                 self, pos[:rows], forward_batch, rows, active_ratios, fm=fm
@@ -6820,9 +6828,7 @@ class DeepseekV4AscendAttnBackend(
                 self.req_to_token.shape[1],
             )
             src = (
-                self.req_to_token[
-                    req_pool_indices[:bs], 0 : src_cols : self.page_size
-                ]
+                self.req_to_token[req_pool_indices[:bs], 0 : src_cols : self.page_size]
                 // self.page_size
             )
             width = metadata.block_tables.shape[1]
@@ -6835,10 +6841,7 @@ class DeepseekV4AscendAttnBackend(
                 full_page_locs = self.req_to_token[
                     req_pool_indices[:bs], 0 : src_cols : self.page_size
                 ]
-                swa = (
-                    self.full_to_swa_index_mapping[full_page_locs]
-                    // self.page_size
-                )
+                swa = self.full_to_swa_index_mapping[full_page_locs] // self.page_size
                 swa_width = metadata.block_tables_swa.shape[1]
                 swa_pages = torch.arange(
                     swa_width, device=metadata.block_tables_swa.device
@@ -7122,10 +7125,9 @@ class DeepseekV4AscendAttnBackend(
                 forward_batch.extend_seq_lens[:bs].clamp(max=SWA_WINDOW).to(torch.int32)
             )
             view.extend_seq_lens = tail_lens_dev
-            view.extend_prefix_lens = (
-                forward_batch.seq_lens[:bs].to(torch.int64)
-                - tail_lens_dev.to(torch.int64)
-            )
+            view.extend_prefix_lens = forward_batch.seq_lens[:bs].to(
+                torch.int64
+            ) - tail_lens_dev.to(torch.int64)
         else:
             # One pinned buffer, one H2D: two separate pin_memory=True allocations
             # each pay a page-lock + DMA setup on NPU, and this runs per tail layer
@@ -7625,7 +7627,10 @@ class DeepseekV4AscendAttnBackend(
                     fm.actual_seq_lengths_kv = torch.where(
                         forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
                     )
-                    if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                    if (
+                        self.is_hybrid_swa
+                        and self.full_to_swa_index_mapping is not None
+                    ):
                         # The base built only full pages. As in graph replay,
                         # leave one page of slack for the potentially lagging
                         # host bound.
@@ -7895,8 +7900,10 @@ class DeepseekV4AscendAttnBackend(
         if min_rows or max_rows:
             tail = getattr(self.forward_metadata, "late_layer_tail", None)
             local_lens = getattr(tail, "extend_seq_lens_cpu", None)
-            rows = max(dp_rows, default=0) if dp_rows is not None else (
-                sum(local_lens) if local_lens is not None else 0
+            rows = (
+                max(dp_rows, default=0)
+                if dp_rows is not None
+                else (sum(local_lens) if local_lens is not None else 0)
             )
             if rows < min_rows or (max_rows and rows > max_rows):
                 return False
@@ -7911,7 +7918,9 @@ class DeepseekV4AscendAttnBackend(
             if (
                 envs.SGLANG_NPU_TAIL_GRAPH_EXACT_MULTI_REQUEST.get()
                 and parallel.tp_size == dp_size == parallel.moe_ep_size
-                and getattr(forward_batch, "global_late_layer_exact_swa_requests", False)
+                and getattr(
+                    forward_batch, "global_late_layer_exact_swa_requests", False
+                )
                 and dp_rows is not None
                 and len(dp_rows) == dp_size
                 and dp_rows[0] > SWA_WINDOW
@@ -7932,10 +7941,9 @@ class DeepseekV4AscendAttnBackend(
                 )
             )
         tail = getattr(self.forward_metadata, "late_layer_tail", None)
-        return (
-            tail is not None
-            and getattr(tail, "extend_seq_lens_cpu", None) == [SWA_WINDOW]
-        )
+        return tail is not None and getattr(tail, "extend_seq_lens_cpu", None) == [
+            SWA_WINDOW
+        ]
 
     def refresh_prefill_tail_graph_metadata(
         self, key: tuple

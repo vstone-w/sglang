@@ -529,7 +529,9 @@ def prefill_topk(
     # Bound chunk size so intermediate [chunk_rows, max_k] bf16 logits stay <= 128 MiB:
     # fits Ascend 950 L2 cache across mqa_logits -> candidate_block_max -> topk while
     # shrinking DeepSelect's internal halMemCreate workspace by 4x at 128K context.
-    chunk_rows = min(_PREFILL_CHUNK_ROWS, max(8, (1 << 27) // max(1, max_k * 2) // 8 * 8))
+    chunk_rows = min(
+        _PREFILL_CHUNK_ROWS, max(8, (1 << 27) // max(1, max_k * 2) // 8 * 8)
+    )
     if out is None:
         out = torch.empty((rows, topk), dtype=torch.int32, device=q_fp4.device)
     for start in range(0, rows, chunk_rows):
@@ -574,7 +576,9 @@ def prefill_topk(
                 ):
                     blk_chunk = block_ids[chunk]
                     absolute = (
-                        blk_chunk if blk_chunk.is_contiguous() else blk_chunk.contiguous()
+                        blk_chunk
+                        if blk_chunk.is_contiguous()
+                        else blk_chunk.contiguous()
                     )
                 else:
                     base = torch.div(ks, block_size, rounding_mode="floor")
@@ -665,9 +669,7 @@ def decode_topk(
     del q_packed, descale_q
     weights = align_mqa_weights(weights)
 
-    klen, block_table, query_indices = _decode_meta(
-        backend, layer, forward_batch, rows
-    )
+    klen, block_table, query_indices = _decode_meta(backend, layer, forward_batch, rows)
     if block_table.shape[0] == rows:
         klen_rows = klen
         block_table_rows = block_table

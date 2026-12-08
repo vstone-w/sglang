@@ -267,9 +267,7 @@ def run_mega_gate(
         and not getattr(forward_batch, "attn_tp_sequence_sharded", False)
         and get_parallel().attn_tp_size == 1
     ):
-        non_padded_cpu = getattr(
-            forward_batch, "global_num_token_non_padded_cpu", None
-        )
+        non_padded_cpu = getattr(forward_batch, "global_num_token_non_padded_cpu", None)
         if isinstance(non_padded_cpu, int) and non_padded_cpu >= num_tokens:
             effective_bound = None
     use_image = (

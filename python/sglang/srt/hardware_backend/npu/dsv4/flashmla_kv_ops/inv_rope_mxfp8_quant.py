@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
 import importlib.util
+from functools import lru_cache
 from typing import Tuple
 
 import torch
@@ -95,11 +95,7 @@ def can_use_inv_rope_mxfp8_quant(
         or positions.dtype not in (torch.int32, torch.int64)
     ):
         return False
-    if (
-        freqs_cis.device != o.device
-        or freqs_cis.ndim != 2
-        or freqs_cis.shape[1] != 32
-    ):
+    if freqs_cis.device != o.device or freqs_cis.ndim != 2 or freqs_cis.shape[1] != 32:
         return False
     if _is_stream_capturing():
         key = (id(freqs_cis), freqs_cis.device)
@@ -144,9 +140,7 @@ def prime_inv_rope_mxfp8_quant(
                 (1, num_heads, 512), dtype=torch.bfloat16, device=freqs_cis.device
             )
         dummy_pos = torch.zeros((1,), dtype=torch_pos_dtype, device=freqs_cis.device)
-        fused_inv_rope_mxfp8_quant(
-            dummy_o, dummy_pos, freqs_cis, n_groups=n_groups
-        )
+        fused_inv_rope_mxfp8_quant(dummy_o, dummy_pos, freqs_cis, n_groups=n_groups)
         _WARMED_KERNEL_KEYS.add(warm_key)
 
 

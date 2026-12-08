@@ -688,7 +688,7 @@ class AscendAttnBackend(AttentionBackend):
         # it replaces: the index tensor must be int64 (and on the device), which
         # `req_pool_indices` already is.
         return (
-            req_to_token[:, :seq_lens_max : self.page_size].index_select(
+            req_to_token[:, : seq_lens_max : self.page_size].index_select(
                 0, req_pool_indices.to(torch.int64)
             )
             // self.page_size

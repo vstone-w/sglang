@@ -229,9 +229,7 @@ def _fill_prefill_low_ratio_rows_npu_kernel(
             hi = zero32 + bs
             for _ in range(search_steps):
                 mid = (lo + hi) // 2
-                c_start = tl.load(
-                    cu_comp_ptr + mid, mask=live_c2 & (mid < bs), other=0
-                )
+                c_start = tl.load(cu_comp_ptr + mid, mask=live_c2 & (mid < bs), other=0)
                 right = (mid < bs) & (c_start <= t)
                 lo = tl.where(right, mid + 1, lo)
                 hi = tl.where(right, hi, mid)
@@ -305,7 +303,9 @@ def fill_prefill_low_ratio_rows_npu(
     if grid_elems == 0:
         return pos_c1, loc_c1, pos_c2, loc_c2, bmap_c2
 
-    dummy64 = pos_c1 if pos_c1 is not None else (pos_c2 if pos_c2 is not None else pos_1d)
+    dummy64 = (
+        pos_c1 if pos_c1 is not None else (pos_c2 if pos_c2 is not None else pos_1d)
+    )
     dummy32 = cu_q
     block_t = 128
     _fill_prefill_low_ratio_rows_npu_kernel[(triton.cdiv(grid_elems, block_t),)](

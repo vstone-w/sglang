@@ -7,14 +7,14 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
-from datetime import datetime
 import json
 import os
-from pathlib import Path
-import tempfile
-from typing import Any
 import sys as _sys
+import tempfile
+from contextlib import nullcontext
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 # Resolve the sibling harness modules from SGLANG_BENCH_DIR (the checkout the
 # caller runs) instead of whatever happens to sit under SGLANG_PATH.
@@ -101,7 +101,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["prefill"],
         help="Run the steady-prefill benchmark (default: prefill)",
     )
-    parser.add_argument("--model_name", "--model-path", dest="model_name", default=DEFAULT_MODEL_NAME)
+    parser.add_argument(
+        "--model_name", "--model-path", dest="model_name", default=DEFAULT_MODEL_NAME
+    )
     parser.add_argument(
         "--sglang_path",
         "--sglang-path",
@@ -109,8 +111,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to SGLang repo root or python/ dir (also reads SGLANG_PATH)",
     )
-    parser.add_argument("--ep", default=None, type=int, help="EP/TP total device count; defaults to all visible NPUs")
-    parser.add_argument("--cp", default=1, type=int, help="Attention CP size (default: 1)")
+    parser.add_argument(
+        "--ep",
+        default=None,
+        type=int,
+        help="EP/TP total device count; defaults to all visible NPUs",
+    )
+    parser.add_argument(
+        "--cp", default=1, type=int, help="Attention CP size (default: 1)"
+    )
     parser.add_argument(
         "--enable_dp_attention",
         "--enable-dp-attention",
@@ -171,9 +180,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Stage all DP requests into waiting_queue under native in-place pause and freeze GC before timing (default: True)",
     )
-    parser.add_argument("--context_length", "--input-len", dest="context_length", default=131072, type=int)
+    parser.add_argument(
+        "--context_length",
+        "--input-len",
+        dest="context_length",
+        default=131072,
+        type=int,
+    )
     parser.add_argument("--cached_tokens", default=None, type=int)
-    parser.add_argument("--non_cached_tokens", "--suffix-len", dest="non_cached_tokens", default=4096, type=int)
+    parser.add_argument(
+        "--non_cached_tokens",
+        "--suffix-len",
+        dest="non_cached_tokens",
+        default=4096,
+        type=int,
+    )
     parser.add_argument(
         "--chunksize",
         "--chunk_size",
@@ -194,7 +215,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         help="Static HBM fraction for weights + KV cache (default: 0.85, aligned with PR #47; also reads MEM_FRACTION_STATIC)",
     )
-    parser.add_argument("--max_total_tokens", "--max-total-tokens", dest="max_total_tokens", default=None, type=int)
+    parser.add_argument(
+        "--max_total_tokens",
+        "--max-total-tokens",
+        dest="max_total_tokens",
+        default=None,
+        type=int,
+    )
 
     parser.add_argument("--yoco_clip", nargs="?", const=140, default=140, type=int)
     parser.add_argument(
@@ -212,7 +239,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--moe-provider",
         dest="moe_provider",
         default="auto",
-        choices=["auto", "allgather", "alltoallv", "deepmegamoe", "deepgemm", "cann_megamoe"],
+        choices=[
+            "auto",
+            "allgather",
+            "alltoallv",
+            "deepmegamoe",
+            "deepgemm",
+            "cann_megamoe",
+        ],
     )
     parser.add_argument(
         "--enable_deepmegamoe",
@@ -237,7 +271,13 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
     )
-    parser.add_argument("--eplb_rebalance_iters", "--eplb-rebalance-iters", dest="eplb_rebalance_iters", default=None, type=int)
+    parser.add_argument(
+        "--eplb_rebalance_iters",
+        "--eplb-rebalance-iters",
+        dest="eplb_rebalance_iters",
+        default=None,
+        type=int,
+    )
     parser.add_argument(
         "--engram_offload",
         "--engram-offload",
@@ -245,11 +285,25 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
     )
-    parser.add_argument("--engram_config", "--engram-config", dest="engram_config", default=None)
-    parser.add_argument("--force_load_balance", action="store_true", help="Set SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1")
-    parser.add_argument("--affinity", default="local12" if os.environ.get("P8_CPU_LAYOUT") else "default", choices=["default", "local12"])
+    parser.add_argument(
+        "--engram_config", "--engram-config", dest="engram_config", default=None
+    )
+    parser.add_argument(
+        "--force_load_balance",
+        action="store_true",
+        help="Set SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1",
+    )
+    parser.add_argument(
+        "--affinity",
+        default="local12" if os.environ.get("P8_CPU_LAYOUT") else "default",
+        choices=["default", "local12"],
+    )
 
-    parser.add_argument("--profile", action="store_true", help="Enable NPU profiling (equivalent to PROFILE=1)")
+    parser.add_argument(
+        "--profile",
+        action="store_true",
+        help="Enable NPU profiling (equivalent to PROFILE=1)",
+    )
     parser.add_argument(
         "--profile_steps",
         "--profile-steps",
@@ -270,7 +324,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile-stack",
         dest="profile_with_stack",
         action=argparse.BooleanOptionalAction,
-        default=_resolve_env_bool("SGLANG_PROFILE_WITH_STACK", "PROFILE_WITH_STACK", default=False),
+        default=_resolve_env_bool(
+            "SGLANG_PROFILE_WITH_STACK", "PROFILE_WITH_STACK", default=False
+        ),
         help="Capture Python source call stacks when CPU activity is active (aligned with SGLANG_PROFILE_WITH_STACK=0|1; default: False)",
     )
     parser.add_argument(
@@ -278,7 +334,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile-record-shapes",
         dest="profile_record_shapes",
         action=argparse.BooleanOptionalAction,
-        default=_resolve_env_bool("SGLANG_PROFILE_RECORD_SHAPES", "PROFILE_RECORD_SHAPES", default=False),
+        default=_resolve_env_bool(
+            "SGLANG_PROFILE_RECORD_SHAPES", "PROFILE_RECORD_SHAPES", default=False
+        ),
         help="Capture operator input shapes when CPU activity is active (aligned with SGLANG_PROFILE_RECORD_SHAPES=0|1; default: False)",
     )
     parser.add_argument(
@@ -302,7 +360,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile-activities",
         dest="profile_activities",
         nargs="+",
-        default=os.environ.get("PROFILE_ACTIVITIES", "CPU,GPU").replace(",", " ").split(),
+        default=os.environ.get("PROFILE_ACTIVITIES", "CPU,GPU")
+        .replace(",", " ")
+        .split(),
         help="Profiler activities aligned with sglang.benchmark: pass '--profile-activities GPU' (or 'NPU') to omit all Host/PyTorch call stacks; '--profile-activities CPU GPU' for Host+Device",
     )
     parser.add_argument(
@@ -313,11 +373,28 @@ def build_parser() -> argparse.ArgumentParser:
         type=_normalize_profiler_level,
     )
     parser.add_argument("--profile_memory", action="store_true")
-    parser.add_argument("--run_dir", "--run-dir", dest="run_dir", default=None, type=Path, metavar="DIR")
-    parser.add_argument("--tracing_path", default=Path("tracing"), type=Path, metavar="DIR")
-    parser.add_argument("--result_jsonl", "--result-jsonl", dest="result_jsonl", default=None, type=Path, metavar="FILE")
-    parser.add_argument("--bench_seed", "--bench-seed", dest="bench_seed", default=42, type=int)
-    parser.add_argument("--check", action="store_true", help="Dry-run command & config resolution without starting NPU workers")
+    parser.add_argument(
+        "--run_dir", "--run-dir", dest="run_dir", default=None, type=Path, metavar="DIR"
+    )
+    parser.add_argument(
+        "--tracing_path", default=Path("tracing"), type=Path, metavar="DIR"
+    )
+    parser.add_argument(
+        "--result_jsonl",
+        "--result-jsonl",
+        dest="result_jsonl",
+        default=None,
+        type=Path,
+        metavar="FILE",
+    )
+    parser.add_argument(
+        "--bench_seed", "--bench-seed", dest="bench_seed", default=42, type=int
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Dry-run command & config resolution without starting NPU workers",
+    )
     return parser
 
 
@@ -430,7 +507,9 @@ def _print_summary(
         ]
 
     if profiling_enabled:
-        json_files = raw_result.get("trace_files") or [str(p) for p in sorted(run_dir.rglob("trace_view.json"))]
+        json_files = raw_result.get("trace_files") or [
+            str(p) for p in sorted(run_dir.rglob("trace_view.json"))
+        ]
         lines += [
             "-" * 78,
             f" ★ Profiling Trace 目录 : {(run_dir / 'profile').resolve()}",
@@ -439,7 +518,9 @@ def _print_summary(
             *(
                 [f"   - trace_view.json    : {p}" for p in json_files[:8]]
                 if json_files
-                else ["   - 原始采集目录已生成（可用 msprof / MindStudio Insight 打开）"]
+                else [
+                    "   - 原始采集目录已生成（可用 msprof / MindStudio Insight 打开）"
+                ]
             ),
         ]
 
@@ -452,10 +533,14 @@ def main() -> None:
     args, extra_argv = build_parser().parse_known_args()
     if "--" in extra_argv:
         extra_argv.remove("--")
-    profiling_enabled = args.profile or _env_bool("PROFILE", False) or bool(args.profile_steps)
+    profiling_enabled = (
+        args.profile or _env_bool("PROFILE", False) or bool(args.profile_steps)
+    )
 
     raw_pr = args.profile_ranks.strip().lower()
-    first_prof_rank = 0 if raw_pr == "all" else int([x for x in raw_pr.split(",") if x.strip()][0])
+    first_prof_rank = (
+        0 if raw_pr == "all" else int([x for x in raw_pr.split(",") if x.strip()][0])
+    )
 
     if args.profile_lite:
         profile_activities = ["npu"]
@@ -463,10 +548,16 @@ def main() -> None:
         profile_with_stack = False
         profile_record_shapes = False
     else:
-        profile_activities = ["npu"] if args.profile_npu_only else _parse_profile_activities(args.profile_activities)
+        profile_activities = (
+            ["npu"]
+            if args.profile_npu_only
+            else _parse_profile_activities(args.profile_activities)
+        )
         profiler_level = args.profiler_level
         profile_with_stack = args.profile_with_stack and ("cpu" in profile_activities)
-        profile_record_shapes = args.profile_record_shapes and ("cpu" in profile_activities)
+        profile_record_shapes = args.profile_record_shapes and (
+            "cpu" in profile_activities
+        )
         if args.profile_with_stack and "cpu" not in profile_activities:
             print(
                 "[Profile] NOTE: --profile-npu-only / activities=npu omits CPU activity; forcing with_stack=False.",
@@ -480,20 +571,32 @@ def main() -> None:
 
     os.environ.setdefault("RANK", "0")
     os.environ.setdefault("WORLD_SIZE", "1")
-    visible_raw = os.environ.get("ASCEND_RT_VISIBLE_DEVICES") or os.environ.get("CUDA_VISIBLE_DEVICES") or "0,1,2,3,4,5,6,7"
+    visible_raw = (
+        os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+        or os.environ.get("CUDA_VISIBLE_DEVICES")
+        or "0,1,2,3,4,5,6,7"
+    )
     os.environ.setdefault("ASCEND_RT_VISIBLE_DEVICES", visible_raw)
     num_nodes = int(os.environ["WORLD_SIZE"])
     available_npus = num_nodes * len([x for x in visible_raw.split(",") if x.strip()])
 
     cp_size = args.cp
     ep_size = args.ep if args.ep is not None else available_npus
-    assert 0 < ep_size <= available_npus, f"--ep 必须在 [1, {available_npus}] 内，当前为 {ep_size}"
-    assert cp_size > 0 and ep_size % (num_nodes * cp_size) == 0, "EP 必须能被 WORLD_SIZE × CP 整除"
+    assert 0 < ep_size <= available_npus, (
+        f"--ep 必须在 [1, {available_npus}] 内，当前为 {ep_size}"
+    )
+    assert cp_size > 0 and ep_size % (num_nodes * cp_size) == 0, (
+        "EP 必须能被 WORLD_SIZE × CP 整除"
+    )
     if not args.enable_dp_attention:
-        assert args.attn_dp_size in (None, 1), "--no-enable-dp-attention 与 --attn-dp-size > 1 冲突"
+        assert args.attn_dp_size in (None, 1), (
+            "--no-enable-dp-attention 与 --attn-dp-size > 1 冲突"
+        )
         dp_size = 1
     else:
-        dp_size = args.attn_dp_size if args.attn_dp_size is not None else (ep_size // cp_size)
+        dp_size = (
+            args.attn_dp_size if args.attn_dp_size is not None else (ep_size // cp_size)
+        )
     assert dp_size > 0 and ep_size % (dp_size * cp_size) == 0, (
         f"ep_size={ep_size} 必须能被 attn_dp_size({dp_size}) × cp({cp_size}) 整除"
     )
@@ -517,14 +620,21 @@ def main() -> None:
         cached_tokens = args.cached_tokens
     else:
         cached_tokens = args.context_length - args.non_cached_tokens
-    assert cached_tokens % PAGE_SIZE == 0, f"cached_tokens={cached_tokens} 必须按 page_size={PAGE_SIZE} 对齐"
+    assert cached_tokens % PAGE_SIZE == 0, (
+        f"cached_tokens={cached_tokens} 必须按 page_size={PAGE_SIZE} 对齐"
+    )
     cp_alignment = 2 * cp_size if cp_size > 1 else 1
     chunksize = args.chunksize // cp_alignment * cp_alignment
     assert chunksize >= PAGE_SIZE
     assert args.yoco_clip >= 0
 
-    disable_overlap = not _env_bool("SGLANG_ZERO_OVERHEAD_SCHEDULING", _env_bool("DEEPINFER_ZERO_OVERHEAD_SCHEDULING", True))
-    effective_moe_provider = "deepmegamoe" if args.enable_deepmegamoe else args.moe_provider
+    disable_overlap = not _env_bool(
+        "SGLANG_ZERO_OVERHEAD_SCHEDULING",
+        _env_bool("DEEPINFER_ZERO_OVERHEAD_SCHEDULING", True),
+    )
+    effective_moe_provider = (
+        "deepmegamoe" if args.enable_deepmegamoe else args.moe_provider
+    )
 
     profile_steps = (
         args.profile_steps
@@ -610,7 +720,9 @@ def main() -> None:
                             "enable_encoder_swa_bounded_replay"
                         ],
                         "env": {
-                            "SGLANG_NPU_DSV41_MQSMLA": os.environ["SGLANG_NPU_DSV41_MQSMLA"]
+                            "SGLANG_NPU_DSV41_MQSMLA": os.environ[
+                                "SGLANG_NPU_DSV41_MQSMLA"
+                            ]
                         },
                         "command": format_offline_cmd(offline_argv),
                         "offline_argv": offline_argv,
@@ -675,7 +787,10 @@ def main() -> None:
             args.result_jsonl.parent.mkdir(parents=True, exist_ok=True)
             with args.result_jsonl.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(enriched, default=str) + "\n")
-            print(f"Benchmark result appended to {args.result_jsonl.resolve()}", flush=True)
+            print(
+                f"Benchmark result appended to {args.result_jsonl.resolve()}",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":

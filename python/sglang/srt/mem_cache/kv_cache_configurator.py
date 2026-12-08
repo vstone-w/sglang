@@ -3428,7 +3428,9 @@ class KVCacheConfigurator:
             and envs.SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU.get()
             and get_exec().graph.cuda_graph_config.prefill.backend == Backend.DISABLED
         ):
-            reserve_mb = max(0, int(envs.SGLANG_NPU_DECODER_TAIL_GRAPH_RESERVE_MB.get()))
+            reserve_mb = max(
+                0, int(envs.SGLANG_NPU_DECODER_TAIL_GRAPH_RESERVE_MB.get())
+            )
             if reserve_mb > 0:
                 tail_graph_reservation_gb = reserve_mb / 1024
                 logger.info(

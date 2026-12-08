@@ -227,7 +227,9 @@ class DecoderReplayTail:
             max_rows=max_rows,
             label="Decoder tail graph",
             capture_scope=capture_scope,
-            capture_all_buckets=not (is_npu() and envs.SGLANG_NPU_DECODER_TAIL_GRAPH_ON_DEMAND.get()),
+            capture_all_buckets=not (
+                is_npu() and envs.SGLANG_NPU_DECODER_TAIL_GRAPH_ON_DEMAND.get()
+            ),
         )
         self._static_ids_global: dict[torch.dtype, torch.Tensor] = {}
         # Older, smaller sets stay alive for the graphs that write and read them.
@@ -313,7 +315,9 @@ class DecoderReplayTail:
             self.runner.ready(max(counts) if dp and counts else num_tokens)
             return False, None
         if is_npu():
-            chunk_limit = envs.SGLANG_NPU_DECODER_TAIL_GRAPH_MAX_PREFILL_CHUNK_ROWS.get()
+            chunk_limit = (
+                envs.SGLANG_NPU_DECODER_TAIL_GRAPH_MAX_PREFILL_CHUNK_ROWS.get()
+            )
             if chunk_limit > 0:
                 counts = forward_batch.global_num_tokens_cpu
                 step_max_tokens = max(counts) if dp and counts else num_tokens
@@ -323,8 +327,10 @@ class DecoderReplayTail:
                     if chunk_rows is None
                     else -(-chunk_rows // max(1, get_parallel().attn_dp_size))
                 )
-                if per_rank_chunk is None or per_rank_chunk > chunk_limit or (
-                    step_max_tokens > chunk_limit
+                if (
+                    per_rank_chunk is None
+                    or per_rank_chunk > chunk_limit
+                    or (step_max_tokens > chunk_limit)
                 ):
                     return False, None
         if not (tail is not None or (dp and forward_batch.is_extend_in_batch)):
@@ -450,7 +456,10 @@ class DecoderReplayTail:
         # this CPU collective on every replay so all ranks choose the same
         # graph schema or all run eager. The blocking gather owns the buffers
         # until it returns, and the runner handles one forward at a time.
-        if self._mhc_schema_vote is None or self._mhc_schema_vote[1].numel() != num_ranks:
+        if (
+            self._mhc_schema_vote is None
+            or self._mhc_schema_vote[1].numel() != num_ranks
+        ):
             self._mhc_schema_vote = (
                 torch.empty(1, dtype=torch.int64, device="cpu"),
                 torch.empty(num_ranks, dtype=torch.int64, device="cpu"),
@@ -503,7 +512,8 @@ class DecoderReplayTail:
         if input_ids_global is None:
             input_ids_global = input_ids
         preserve_mhc_state = (
-            eager_npu_tail and envs.SGLANG_NPU_DECODER_TAIL_GRAPH_PRESERVE_MHC_STATE.get()
+            eager_npu_tail
+            and envs.SGLANG_NPU_DECODER_TAIL_GRAPH_PRESERVE_MHC_STATE.get()
         )
         if preserve_mhc_state:
             leaves, state_key, rebuild = _flatten_npu_tail_state(state)
@@ -1101,9 +1111,7 @@ def _enter_eager_tail_in_prefill_graph(
         and backend.prefill_graph_replay_batch is not None
         and not get_flags().dp.capturing_prefill_graph
     ):
-        backend.prefill_graph_active_tail = getattr(
-            tail_meta, "late_layer_tail", None
-        )
+        backend.prefill_graph_active_tail = getattr(tail_meta, "late_layer_tail", None)
     try:
         saved = backend.enter_late_layer_tail(forward_batch)
     finally:

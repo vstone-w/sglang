@@ -650,6 +650,7 @@ def _mhc_pre_impl() -> str:
         return override
     try:
         from sgl_kernel_npu.operators.utils.cann import detect_cann_version
+
         version = detect_cann_version()
     except Exception:
         return "auto"

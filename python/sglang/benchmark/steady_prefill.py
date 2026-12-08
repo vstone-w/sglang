@@ -27,13 +27,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Callable
 import inspect
 import json
 import os
-from pathlib import Path
 import random
 import time
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 # PR #47 sizes its prefill batch for 31 chunks (5 warmup + 26 steady chunks).
@@ -92,7 +92,9 @@ def _resolve_env_bool(*names: str, default: bool = False) -> bool:
     return default
 
 
-def _normalize_activity_tokens(raw_items: list[str] | tuple[str, ...] | str | None) -> list[str]:
+def _normalize_activity_tokens(
+    raw_items: list[str] | tuple[str, ...] | str | None,
+) -> list[str]:
     if raw_items is None:
         return ["cpu", "npu"]
     items = [raw_items] if isinstance(raw_items, str) else list(raw_items)
@@ -119,8 +121,7 @@ def _filter_sig_kwargs(callable_obj: Any, cand: dict[str, Any]) -> dict[str, Any
     except (TypeError, ValueError):
         return cand
     if any(
-        param.kind == inspect.Parameter.VAR_KEYWORD
-        for param in sig.parameters.values()
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
     ):
         return cand
     return {k: v for k, v in cand.items() if k in sig.parameters}
@@ -242,15 +243,25 @@ def build_npu_profiler(output_dir: Path, *, dp_rank: int | None = None):
         acts.append(p.ProfilerActivity.NPU)
 
     has_cpu = p.ProfilerActivity.CPU in acts
-    with_stack = (not lite) and has_cpu and _resolve_env_bool(
-        "SGLANG_PROFILE_WITH_STACK", "PROFILE_WITH_STACK", default=False
+    with_stack = (
+        (not lite)
+        and has_cpu
+        and _resolve_env_bool(
+            "SGLANG_PROFILE_WITH_STACK", "PROFILE_WITH_STACK", default=False
+        )
     )
-    record_shapes = (not lite) and has_cpu and _resolve_env_bool(
-        "SGLANG_PROFILE_RECORD_SHAPES", "PROFILE_RECORD_SHAPES", default=False
+    record_shapes = (
+        (not lite)
+        and has_cpu
+        and _resolve_env_bool(
+            "SGLANG_PROFILE_RECORD_SHAPES", "PROFILE_RECORD_SHAPES", default=False
+        )
     )
     profile_memory = _env_bool("PROFILE_MEMORY", False)
 
-    raw_level = "level0" if lite else os.environ.get("PROFILER_LEVEL", "level1").strip().lower()
+    raw_level = (
+        "level0" if lite else os.environ.get("PROFILER_LEVEL", "level1").strip().lower()
+    )
     level_map = {
         "0": "Level0",
         "level0": "Level0",
@@ -279,7 +290,9 @@ def build_npu_profiler(output_dir: Path, *, dp_rank: int | None = None):
     if hasattr(p, "ExportType"):
         cand_exp["export_type"] = [p.ExportType.Text]
     if hasattr(p, "AiCMetrics"):
-        if level_attr in ("Level0", "Level_none") and hasattr(p.AiCMetrics, "AiCoreNone"):
+        if level_attr in ("Level0", "Level_none") and hasattr(
+            p.AiCMetrics, "AiCoreNone"
+        ):
             cand_exp["aic_metrics"] = p.AiCMetrics.AiCoreNone
         elif hasattr(p.AiCMetrics, "PipeUtilization"):
             cand_exp["aic_metrics"] = p.AiCMetrics.PipeUtilization
@@ -298,7 +311,9 @@ def build_npu_profiler(output_dir: Path, *, dp_rank: int | None = None):
         "with_modules": with_stack,
         "profile_memory": profile_memory,
         "experimental_config": p._ExperimentalConfig(**exp_kwargs),
-        "on_trace_ready": p.tensorboard_trace_handler(str(output_dir), **handler_kwargs),
+        "on_trace_ready": p.tensorboard_trace_handler(
+            str(output_dir), **handler_kwargs
+        ),
     }
     prof_kwargs = _filter_sig_kwargs(p.profile, cand_prof)
     tag = f"DP{dp_rank}" if dp_rank is not None else "NPU"
@@ -322,7 +337,9 @@ def finalize_npu_profiles(profile_root: Path) -> list[str]:
     with_stack = (not _env_bool("PROFILE_LITE", False)) and _resolve_env_bool(
         "SGLANG_PROFILE_WITH_STACK", "PROFILE_WITH_STACK", default=False
     )
-    rank_dirs = sorted(d for d in profile_root.iterdir() if d.is_dir() and d.name.startswith("dp"))
+    rank_dirs = sorted(
+        d for d in profile_root.iterdir() if d.is_dir() and d.name.startswith("dp")
+    )
     if len(rank_dirs) > 1 and analyse is not None:
         try:
             analyse(str(profile_root), max_process_number=min(8, len(rank_dirs)))
@@ -335,7 +352,9 @@ def finalize_npu_profiles(profile_root: Path) -> list[str]:
             except TypeError:
                 analyse(str(rank_dir))
             except Exception as exc:
-                print(f"[Profile] WARNING: analyse({rank_dir}) failed: {exc}", flush=True)
+                print(
+                    f"[Profile] WARNING: analyse({rank_dir}) failed: {exc}", flush=True
+                )
         if not with_stack:
             _strip_residual_stack_events(rank_dir)
     return [str(p.resolve()) for p in sorted(profile_root.rglob("trace_view.json"))]
@@ -349,7 +368,11 @@ def _strip_residual_stack_events(trace_dir: Path) -> None:
                 prev = b""
                 while chunk := f.read(4 * 1024 * 1024):
                     buf = prev + chunk
-                    if b'"python_function"' in buf or b'"Call stack"' in buf or b'"Call Stack"' in buf:
+                    if (
+                        b'"python_function"' in buf
+                        or b'"Call stack"' in buf
+                        or b'"Call Stack"' in buf
+                    ):
                         has_stack = True
                         break
                     prev = chunk[-64:]
@@ -369,10 +392,19 @@ def _strip_residual_stack_events(trace_dir: Path) -> None:
                         ev_args.pop("Call stack", None)
                         ev_args.pop("Call Stack", None)
                 filtered.append(ev)
-            out_obj = filtered if isinstance(data, list) else {**data, "traceEvents": filtered}
-            json_path.write_text(json.dumps(out_obj, ensure_ascii=False), encoding="utf-8")
+            out_obj = (
+                filtered
+                if isinstance(data, list)
+                else {**data, "traceEvents": filtered}
+            )
+            json_path.write_text(
+                json.dumps(out_obj, ensure_ascii=False), encoding="utf-8"
+            )
         except Exception as exc:
-            print(f"[Profile] WARNING: failed to strip stack from {json_path}: {exc}", flush=True)
+            print(
+                f"[Profile] WARNING: failed to strip stack from {json_path}: {exc}",
+                flush=True,
+            )
 
 
 def _parse_profile_ranks(raw: str, dp: int) -> set[int]:
@@ -464,7 +496,11 @@ async def wait_for_rank_markers(
     while missing := [p.name for p in paths if not p.is_file()]:
         if tasks:
             for t in tasks:
-                if t.done() and not t.cancelled() and (exc := t.exception()) is not None:
+                if (
+                    t.done()
+                    and not t.cancelled()
+                    and (exc := t.exception()) is not None
+                ):
                     raise exc
         if time.monotonic() >= deadline:
             raise TimeoutError(
@@ -542,7 +578,9 @@ def measured_scheduler(server_args, port_args, gpu_id, *args, **kwargs):
     target = int(os.environ["DSV41_PREFILL_REQUESTS"])
     target_chunk = int(os.environ["DSV41_PREFILL_CHUNK"])
     profile_steps = int(os.environ.get("DSV41_BENCH_PROFILE_STEPS", "0"))
-    profile_skip = int(os.environ.get("DSV41_BENCH_PROFILE_SKIP", str(PREFILL_TOTAL_CHUNKS)))
+    profile_skip = int(
+        os.environ.get("DSV41_BENCH_PROFILE_SKIP", str(PREFILL_TOTAL_CHUNKS))
+    )
     raw_ranks = os.environ.get("DSV41_BENCH_PROFILE_RANKS", "0")
 
     install_staging_hooks(Scheduler, folder, target)
@@ -580,7 +618,9 @@ def measured_scheduler(server_args, port_args, gpu_id, *args, **kwargs):
         profiler_active = False
         profiler_done = True
         if _is_dp_leader():
-            (folder / f"profile-dp{dp_rank}.done").write_text(str(captured), encoding="utf-8")
+            (folder / f"profile-dp{dp_rank}.done").write_text(
+                str(captured), encoding="utf-8"
+            )
 
     def profile_batch(self, batch, *b_args, **b_kwargs):
         nonlocal launches, small_launches, captured, profiler, profiler_active
@@ -680,7 +720,9 @@ def measured_scheduler(server_args, port_args, gpu_id, *args, **kwargs):
         f_iter = int(batch.forward_iter)
         seen.update(req.rid for req in batch.reqs)
         for req in batch.reqs:
-            t0 = req_first_ts.setdefault(req.rid, launch_ts if launch_ts is not None else now)
+            t0 = req_first_ts.setdefault(
+                req.rid, launch_ts if launch_ts is not None else now
+            )
             if req.finished():
                 finished.add(req.rid)
                 ttft_pairs.append([f_iter, (now - t0) * 1000.0])
@@ -736,9 +778,7 @@ def summarize(
             else list(raw_trace)
         )
         # Drop any trailing partial drain chunk when full steady chunks precede it.
-        if target_chunk > 0 and any(
-            int(row[3]) >= target_chunk - 128 for row in trace
-        ):
+        if target_chunk > 0 and any(int(row[3]) >= target_chunk - 128 for row in trace):
             # An engine that splits a suffix into sub-chunk extends has no full
             # chunk at all; trimming those rows would leave nothing to measure.
             while len(trace) > 2 and int(trace[-1][3]) < target_chunk - 128:
@@ -773,7 +813,9 @@ def summarize(
         if measure_steps is not None and measure_steps > 0:
             rows = rows[:measure_steps]
         if not rows:
-            raise ValueError(f"No measured prefill steps after warmup on DP rank {index}")
+            raise ValueError(
+                f"No measured prefill steps after warmup on DP rank {index}"
+            )
 
         span = float(rows[-1][2]) - start
         if span <= 0:
@@ -785,7 +827,11 @@ def summarize(
         if index == 0:
             prev_end = start
             for r in rows:
-                t_start = float(r[1]) if (r[1] is not None and float(r[1]) >= prev_end) else prev_end
+                t_start = (
+                    float(r[1])
+                    if (r[1] is not None and float(r[1]) >= prev_end)
+                    else prev_end
+                )
                 step_ms_rank0.append(max(0.0, (float(r[2]) - t_start) * 1000.0))
                 prev_end = float(r[2])
 
@@ -793,7 +839,9 @@ def summarize(
     avg_step_ms = spans[0] / steps[0] * 1000.0
     per_device_tps = per_rank[0] / devices_per_rank
 
-    warmup_end_iter = int(filtered_traces[0][eff_warmup - 1][0]) if eff_warmup > 0 else -1
+    warmup_end_iter = (
+        int(filtered_traces[0][eff_warmup - 1][0]) if eff_warmup > 0 else -1
+    )
     steady_ttfts_ms = [
         float(ms)
         for it, ms in ttft_pairs
@@ -813,7 +861,9 @@ def summarize(
         "prefill_seconds_per_rank": spans,
         "prefill_avg_step_ms": avg_step_ms,
         "prefill_step_min_ms": min(step_ms_rank0) if step_ms_rank0 else avg_step_ms,
-        "prefill_step_p50_ms": _percentile(step_ms_rank0, 0.50) if step_ms_rank0 else avg_step_ms,
+        "prefill_step_p50_ms": _percentile(step_ms_rank0, 0.50)
+        if step_ms_rank0
+        else avg_step_ms,
         "prefill_step_max_ms": max(step_ms_rank0) if step_ms_rank0 else avg_step_ms,
         "prefill_tokens_per_s_per_rank": per_rank,
         # Match DeepInfer's DP0 reporting, normalized by its attention-group size.
@@ -909,7 +959,9 @@ async def workload(
             await resume_schedulers(engine)
             await asyncio.gather(*seed_tasks)
         else:
-            await asyncio.gather(*(seed_rank(rank, prefixes[rank]) for rank in range(dp)))
+            await asyncio.gather(
+                *(seed_rank(rank, prefixes[rank]) for rank in range(dp))
+            )
 
     # Build all benchmark requests in RAM while all schedulers are completely idle.
     t_stage0 = time.monotonic()
@@ -1107,7 +1159,9 @@ def main(argv=None):
         ):
             parser.error("--affinity local12 requires a single-node Linux NPU run")
         if _env_bool("SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"):
-            parser.error("--affinity local12 requires shared NPU visibility across workers")
+            parser.error(
+                "--affinity local12 requires shared NPU visibility across workers"
+            )
         if _env_bool("SGLANG_SET_CPU_AFFINITY"):
             parser.error("--affinity local12 conflicts with SGLANG_SET_CPU_AFFINITY")
         device_ids = [cfg.base_gpu_id + i * cfg.gpu_id_step for i in range(cfg.tp_size)]
@@ -1121,7 +1175,8 @@ def main(argv=None):
     else:
         os.environ.pop("SGLANG_BENCH_WORKER_CPU_SETS", None)
     dp = cfg.attn_dp_size
-    devices_per_rank = cfg.tp_size // (cfg.attn_dp_size * cfg.attn_cp_size)
+    # The trace counts a DP replica's full extend before CP shards it.
+    devices_per_rank = cfg.tp_size // cfg.attn_dp_size
     if dp <= 0 or devices_per_rank <= 0:
         parser.error("Invalid DP or attention-TP width")
     if bench_profile_steps < 0 or not 0 <= args.bench_profile_dp_rank < dp:
@@ -1129,7 +1184,8 @@ def main(argv=None):
 
     steady_target_chunks = max(
         PREFILL_TOTAL_CHUNKS,
-        args.warmup_steps + (args.measure_steps if args.measure_steps is not None else 26),
+        args.warmup_steps
+        + (args.measure_steps if args.measure_steps is not None else 26),
     )
     total_chunks = steady_target_chunks + (
         bench_profile_steps + 8 if bench_profile_steps > 0 else 0
@@ -1155,14 +1211,18 @@ def main(argv=None):
             f"--prefill-num-requests {min_reqs_two_chunks} (or reduce chunk size)"
         )
     if bench_profile_steps > 0 and actual_full_chunks < bench_profile_steps + 5:
-        min_prof_reqs = ((bench_profile_steps + 5) * chunk + args.suffix_len - 1) // args.suffix_len
+        min_prof_reqs = (
+            (bench_profile_steps + 5) * chunk + args.suffix_len - 1
+        ) // args.suffix_len
         parser.error(
             f"Total non-cached tokens per DP rank ({requests_per_rank * args.suffix_len}) "
             f"only fill {actual_full_chunks} chunks of {chunk}, need at least "
             f"{bench_profile_steps + 5} for steady timing + profiling; pass at least "
             f"--prefill-num-requests {min_prof_reqs} or reduce chunk size"
         )
-    profile_skip = min(steady_target_chunks, max(3, actual_full_chunks - bench_profile_steps - 3))
+    profile_skip = min(
+        steady_target_chunks, max(3, actual_full_chunks - bench_profile_steps - 3)
+    )
     profile_ranks_str = (
         args.bench_profile_ranks
         or os.environ.get("PROFILE_RANKS")
@@ -1208,7 +1268,9 @@ def main(argv=None):
         )
         if bench_profile_steps > 0:
             missing_prof = [
-                r for r in expected_prof_ranks if not (folder / f"profile-dp{r}.done").exists()
+                r
+                for r in expected_prof_ranks
+                if not (folder / f"profile-dp{r}.done").exists()
             ]
             if missing_prof:
                 # The worker writes the marker when it closes the window, which
@@ -1247,9 +1309,7 @@ def main(argv=None):
     # Engine workers have exited and closed raw profiler files; run offline
     # msprof / torch_npu analysis cleanly in the non-daemon main process.
     trace_files = (
-        finalize_npu_profiles(folder / "profile")
-        if bench_profile_steps > 0
-        else []
+        finalize_npu_profiles(folder / "profile") if bench_profile_steps > 0 else []
     )
 
     traces = [p["samples"] for p in payloads]
@@ -1308,9 +1368,7 @@ def main(argv=None):
         speculative_algorithm=cfg.speculative_algorithm,
         speculative_num_draft_tokens=cfg.speculative_num_draft_tokens,
         nextn=(
-            cfg.speculative_num_draft_tokens - 1
-            if cfg.speculative_algorithm
-            else 0
+            cfg.speculative_num_draft_tokens - 1 if cfg.speculative_algorithm else 0
         ),
         tp_size=cfg.tp_size,
         attn_dp_size=cfg.attn_dp_size,

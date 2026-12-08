@@ -17,7 +17,9 @@ the cycle request-bank ABI instead. There is no paged state allocator or
 
 from __future__ import annotations
 
+import importlib.util
 import logging
+from functools import lru_cache
 from typing import Iterable, List, Optional, Tuple
 
 import torch
@@ -48,9 +50,6 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4SingleKVPool,
     DeepSeekV4TokenToKVPool,
 )
-from functools import lru_cache
-import importlib.util
-
 from sglang.srt.runtime_context import get_schedule
 
 logger = logging.getLogger(__name__)
@@ -511,8 +510,7 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
         npu_num_pages = (self.size + kp + 1) // kp
         k_dim, scale_dim, k_dtype, scale_dtype = self._npu_index_row_dims()
         assert k_dtype == torch.uint8 and scale_dtype == torch.uint8, (
-            "combined index K requires packed uint8 rows, got "
-            f"{k_dtype}/{scale_dtype}"
+            f"combined index K requires packed uint8 rows, got {k_dtype}/{scale_dtype}"
         )
         row_bytes = k_dim + scale_dim
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
@@ -658,9 +656,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             f"c{ratio}:{self._npu_layout_tag(self.compressed_kv_layout(ratio))}"
             for ratio in sorted(set(self.compression_ratios) - {0})
         ]
-        return ",".join(
-            [self._npu_layout_tag(self._window_kv_layout()), *compressed]
-        )
+        return ",".join([self._npu_layout_tag(self._window_kv_layout()), *compressed])
 
     @property
     def v41_uses_mqsmla(self) -> bool:
@@ -1421,9 +1417,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         compact = torch.cat((raw[:, :512], exponents), dim=1)
         flat = buf.view(torch.uint8).view(-1, buf.shape[-1])
         sink = flat.shape[0] - 1
-        safe_slots = torch.where(
-            valid, slots, torch.full_like(slots, sink)
-        ).clamp_(0, sink)
+        safe_slots = torch.where(valid, slots, torch.full_like(slots, sink)).clamp_(
+            0, sink
+        )
         flat.index_copy_(0, safe_slots, compact)
 
     def set_swa_key_buffer_radix_fused_norm_rope(
@@ -1569,8 +1565,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             sin_list.append(entry[1])
 
         bufs = [
-            pool.kv_buffer[self._swa_local_layer_id(layer_id)]
-            for layer_id in layer_ids
+            pool.kv_buffer[self._swa_local_layer_id(layer_id)] for layer_id in layer_ids
         ]
         slot_out = getattr(self, "_commit_kv_slot_out", None)
         if (
@@ -1578,9 +1573,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             or slot_out.shape[1] < rows
             or slot_out.device != stacked.device
         ):
-            slot_out = torch.empty(
-                (3, rows), dtype=torch.int32, device=stacked.device
-            )
+            slot_out = torch.empty((3, rows), dtype=torch.int32, device=stacked.device)
             self._commit_kv_slot_out = slot_out
 
         if envs.SGLANG_NPU_DSV41_FUSED_COMMIT_KV_QUANT.get():
@@ -1627,9 +1620,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             rows,
         )
         for i, buf in enumerate(bufs):
-            self._write_arch35_packed_kv(
-                buf=buf, loc=slot_out[i], cache=scratch[i]
-            )
+            self._write_arch35_packed_kv(buf=buf, loc=slot_out[i], cache=scratch[i])
         return decide(True, f"3-stage V4_FP8 ring, rows={rows}")
 
     def set_compress_buffer(

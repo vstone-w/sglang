@@ -11,8 +11,8 @@ support fixed-metadata prefill graphs; dynamic index sources remain eager.
 
 from __future__ import annotations
 
-from functools import lru_cache
 import importlib.util
+from functools import lru_cache
 from typing import Optional, Tuple
 
 import torch
@@ -44,7 +44,9 @@ def use_dsv41_tilelang_ops(device: torch.device | str | None = None) -> bool:
     return is_npu_arch35() and _deepinfer_tilelang_installed()
 
 
-def is_dsv41_eager_prefill(forward_batch, device: torch.device | str | None = None) -> bool:
+def is_dsv41_eager_prefill(
+    forward_batch, device: torch.device | str | None = None
+) -> bool:
     """Return True on MQSMLA eager (non-capturing) extend/prefill steps on Ascend 950."""
     if (
         forward_batch is None
@@ -135,8 +137,10 @@ def align_mqa_weights(weights: torch.Tensor) -> torch.Tensor:
     if weights.stride(0) % elements_per_alignment == 0:
         return weights
     row_stride = (
-        weights.size(1) + elements_per_alignment - 1
-    ) // elements_per_alignment * elements_per_alignment
+        (weights.size(1) + elements_per_alignment - 1)
+        // elements_per_alignment
+        * elements_per_alignment
+    )
     storage = torch.zeros(
         (weights.size(0), row_stride), dtype=weights.dtype, device=weights.device
     )
@@ -183,11 +187,15 @@ def as_4d_uint8_kv_cache(cache: torch.Tensor) -> torch.Tensor:
     raise ValueError(f"Unsupported KV cache tensor shape: {tuple(cache.shape)}")
 
 
-def store_flashmla_kv(values: torch.Tensor, cache: torch.Tensor, slots: torch.Tensor) -> None:
+def store_flashmla_kv(
+    values: torch.Tensor, cache: torch.Tensor, slots: torch.Tensor
+) -> None:
     """Quantize bf16 rows [n, 512] into 288B (FP4+E4M3) or 528B (FP8+UE8M0) pool rows."""
     from .flashmla_kv_ops.store_kv_cache import store_kv_cache
 
-    store_kv_cache(values, as_4d_uint8_kv_cache(cache), slots.to(torch.int32).contiguous())
+    store_kv_cache(
+        values, as_4d_uint8_kv_cache(cache), slots.to(torch.int32).contiguous()
+    )
 
 
 def bf16_gemm_nt_aligned(
@@ -213,7 +221,9 @@ def bf16_gemm_nt_aligned(
     return out
 
 
-def ensure_layer_fused_compress_proj(layer) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+def ensure_layer_fused_compress_proj(
+    layer,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Build fused ``[wgate, wkv, scaled_weights_proj]`` BF16 weight once with zero HBM duplication.
 
     ``compressor.wgate.weight`` and ``compressor.wkv.weight`` are re-pointed to
@@ -234,9 +244,13 @@ def ensure_layer_fused_compress_proj(layer) -> Tuple[Optional[torch.Tensor], Opt
     scaled_idx_w = None
     if getattr(layer, "indexer", None) is not None:
         scaled_idx_w = (
-            layer.indexer.weights_proj.weight.detach().to(torch.float32)
-            * float(layer.indexer.head_weight_scale)
-        ).to(torch.bfloat16).contiguous()
+            (
+                layer.indexer.weights_proj.weight.detach().to(torch.float32)
+                * float(layer.indexer.head_weight_scale)
+            )
+            .to(torch.bfloat16)
+            .contiguous()
+        )
 
     compressor = getattr(layer, "compressor", None)
     if compressor is not None:
@@ -371,12 +385,16 @@ def _host_prefill_seq_pairs(
     """Extract host-only ``(prefix_lens, extend_lens)`` without triggering D2H sync."""
     if forward_batch is None or bs_seq <= 0:
         return None, None
-    ext = _extract_host_ints(getattr(forward_batch, "extend_seq_lens_cpu", None), bs_seq)
+    ext = _extract_host_ints(
+        getattr(forward_batch, "extend_seq_lens_cpu", None), bs_seq
+    )
     pref = _extract_host_ints(
         getattr(forward_batch, "extend_prefix_lens_cpu", None), bs_seq
     )
     if pref is None and ext is not None:
-        seq_tot = _extract_host_ints(getattr(forward_batch, "seq_lens_cpu", None), bs_seq)
+        seq_tot = _extract_host_ints(
+            getattr(forward_batch, "seq_lens_cpu", None), bs_seq
+        )
         if seq_tot is not None:
             pref = [max(0, tot - q) for tot, q in zip(seq_tot, ext)]
     return pref, ext
@@ -497,11 +515,15 @@ def prefill_compress_and_project(
     score = proj_out[:, :head_dim]
     latent_in = proj_out[:, head_dim : 2 * head_dim]
     if use_idx_cols:
-        index_weights = align_mqa_weights(proj_out[:, 2 * head_dim :].to(torch.bfloat16))
+        index_weights = align_mqa_weights(
+            proj_out[:, 2 * head_dim :].to(torch.bfloat16)
+        )
 
     pad = int(getattr(fm, "c2_loc").numel())
     if pad == 0 or x_2d.shape[0] == 0:
-        return torch.empty((pad, head_dim), dtype=torch.bfloat16, device=x.device), index_weights
+        return torch.empty(
+            (pad, head_dim), dtype=torch.bfloat16, device=x.device
+        ), index_weights
 
     state_pool = pool._get_state_pool(layer.layer_id, False)
     state_3d = state_pool.state_cache_3d

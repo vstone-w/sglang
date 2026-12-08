@@ -1378,9 +1378,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ForwardContext(attn_backend=attn_backend), forward_batch=forward_batch
         ):
             if not self.use_captured_attn_metadata:
-                has_tail_bucket = (
-                    self._is_breakable_backend
-                    and hasattr(attn_backend, "_prefill_graph_tail_bucket_rows")
+                has_tail_bucket = self._is_breakable_backend and hasattr(
+                    attn_backend, "_prefill_graph_tail_bucket_rows"
                 )
                 if has_tail_bucket:
                     attn_backend._prefill_graph_tail_bucket_rows = int(
@@ -1448,9 +1447,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             padded_view.input_ids = static_forward_batch.input_ids
             attn_backend.init_forward_metadata_out_graph(padded_view)
         elif not self.use_captured_attn_metadata:
-            has_tail_bucket = (
-                self._is_breakable_backend
-                and hasattr(attn_backend, "_prefill_graph_tail_bucket_rows")
+            has_tail_bucket = self._is_breakable_backend and hasattr(
+                attn_backend, "_prefill_graph_tail_bucket_rows"
             )
             # An idle DP rank retains the padded graph shape for collective
             # participation, but has no real sparse queries or KV writes.
@@ -1978,9 +1976,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     forward_batch
                 )
             else:
-                has_tail_bucket = (
-                    self._is_breakable_backend
-                    and hasattr(attn_backend, "_prefill_graph_tail_bucket_rows")
+                has_tail_bucket = self._is_breakable_backend and hasattr(
+                    attn_backend, "_prefill_graph_tail_bucket_rows"
                 )
                 if has_tail_bucket:
                     attn_backend._prefill_graph_tail_bucket_rows = int(
