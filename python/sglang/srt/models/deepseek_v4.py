@@ -6498,6 +6498,10 @@ class DeepseekV4ForCausalLM(
         input_ids, input_embeds = self.prepare_language_model_inputs(
             input_ids, forward_batch, input_embeds
         )
+        if _is_npu and getattr(
+            self.model, "_defer_npu_tail_scatter_to_postprocess", False
+        ):
+            get_attn_backend().prefill_graph_active_tail = None
         with get_attn_tp_context().maybe_input_scattered(forward_batch):
             hidden_states = self.model.forward(
                 input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
