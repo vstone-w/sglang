@@ -24,8 +24,6 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
 _OUTPUT_ALIGNMENT_BYTES = 32
-# Keyed by (id(freqs_cis), device) -> (freqs_cis_ref, fp32_concat_table).
-_COS_SIN_CONCAT_CACHE: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 @lru_cache(maxsize=1)
@@ -148,17 +146,11 @@ def align_mqa_weights(weights: torch.Tensor) -> torch.Tensor:
 
 def get_cos_sin_concat(freqs_cis: torch.Tensor) -> torch.Tensor:
     """Return cached ``[max_pos, rope_dim]`` FP32 ``cat(real, imag)`` RoPE table."""
-    key = (id(freqs_cis), freqs_cis.device)
-    cached = _COS_SIN_CONCAT_CACHE.get(key)
-    if cached is not None and cached[0] is freqs_cis:
-        return cached[1]
-    table = (
-        torch.cat((freqs_cis.real.contiguous(), freqs_cis.imag.contiguous()), dim=-1)
-        .to(dtype=torch.float32)
-        .contiguous()
+    from .flashmla_kv_ops.inv_rope_mxfp8_quant import (
+        get_cos_sin_concat as _shared_get_cos_sin_concat,
     )
-    _COS_SIN_CONCAT_CACHE[key] = (freqs_cis, table)
-    return table
+
+    return _shared_get_cos_sin_concat(freqs_cis)
 
 
 def as_3d_single_head(x: torch.Tensor) -> torch.Tensor:
