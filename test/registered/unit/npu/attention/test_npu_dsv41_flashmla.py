@@ -525,6 +525,129 @@ class TestPhysicalizeControlFlow(unittest.TestCase):
         (_, _, lens, _) = calls[0]
         self.assertEqual(lens.reshape(-1).tolist(), [3, 3, 0, 0, 0, 0])
 
+    def test_prefill_bucket_padding_keeps_table_gathers_in_bounds(self):
+        backend = _physicalize_backend(page_size=4)
+        backend.forward_metadata.actual_seq_lengths_q_pa = torch.tensor([0, 2])
+        calls = self._run(
+            backend,
+            torch.zeros(4, 2, dtype=torch.int32),
+            1,
+            SimpleNamespace(
+                batch_size=1,
+                forward_mode=SimpleNamespace(is_target_verify=lambda: False),
+            ),
+            lengths=torch.tensor([[1], [1], [0], [0]], dtype=torch.int32),
+            page_table=torch.tensor([[7, 3]], dtype=torch.int32),
+        )
+        self.assertEqual(calls[0][3].tolist(), [[7, 3]] * 4)
+
+
+class TestWindowPhysicalization(unittest.TestCase):
+    def test_ragged_requests_and_padding_use_the_swa_page_table(self):
+        backend = _physicalize_backend(page_size=4)
+        fm = backend.forward_metadata
+        fm.actual_seq_lengths_q_pa = torch.tensor([0, 2, 3], dtype=torch.int32)
+        fm.swa_page_table = torch.tensor([[7, 3], [9, 5]], dtype=torch.int32)
+        indices = torch.tensor(
+            [[[2, 3, 4, -1]], [[3, 4, 5, -1]], [[0, 1, -1, -1]], [[0, -1, -1, -1]]],
+            dtype=torch.int32,
+        )
+        lengths = torch.tensor([[3], [3], [2], [1]], dtype=torch.int32)
+        backend._dsv41_physicalize_window_indices(SimpleNamespace(), indices, lengths)
+        self.assertEqual(
+            indices[:, 0].tolist(),
+            [[30, 31, 12, -1], [31, 12, 13, -1], [36, 37, -1, -1], [-1] * 4],
+        )
+        self.assertEqual(lengths[:, 0].tolist(), [3, 3, 2, 0])
+
+    def test_cp_queries_use_their_selected_table_rows(self):
+        backend = _physicalize_backend(page_size=4)
+        backend.forward_metadata.actual_seq_lengths_q_pa = torch.arange(4)
+        backend.forward_metadata.swa_page_table = torch.tensor([[7], [9], [7]])
+        indices = torch.tensor([[[0, 1]], [[1, 2]], [[2, 3]]], dtype=torch.int32)
+        lengths = torch.full((3, 1), 2, dtype=torch.int32)
+        batch = SimpleNamespace(batch_size=3, req_pool_indices=torch.tensor([19, 23]))
+        backend._dsv41_physicalize_window_indices(batch, indices, lengths)
+        self.assertEqual(indices[:, 0].tolist(), [[28, 29], [37, 38], [30, 31]])
+
+    def test_draft_ring_slots_are_not_physicalized_twice(self):
+        backend = _physicalize_backend()
+        backend.use_dsv41_flashmla = True
+        backend._is_dspark_draft_worker = True
+        backend._draft_swa_ring_size = 256
+        backend.forward_metadata.ori_sparse_indices = torch.tensor([[[4, 5]]])
+        physical = torch.tensor([[[516, 517]]], dtype=torch.int32)
+        lengths = torch.tensor([[2]], dtype=torch.int32)
+        backend._dsv41_window_indices = MagicMock(return_value=(physical, lengths))
+        backend._dsv41_physicalize_window_indices = MagicMock()
+        backend._dsv41_low_ratios = lambda: ()
+        backend._dsv41_attention_kernel_metadata(SimpleNamespace())
+        backend._dsv41_physicalize_window_indices.assert_not_called()
+        self.assertEqual(physical.tolist(), [[[516, 517]]])
+
+
+class TestPagedPrefillGather(unittest.TestCase):
+    def test_graph_consumer_gathers_its_sources_topk_and_returns_bf16(self):
+        backend = _physicalize_backend(page_size=4)
+        backend._dsv4_q_head_num = 64
+        backend._dsv4_compress_ratios = [0, 1, 1]
+        backend._dsv41_index_source_layers = (1,)
+        backend._dsv41_prefill_gather = {}
+        backend._dsv41_dedup_scratch = {}
+        backend._dsv41_query_row_count = lambda batch: None
+        source_topk = torch.tensor([[2, -1], [5, -1]], dtype=torch.int32)
+        fm = backend.forward_metadata
+        fm.dsv4_prefill_graph_state = SimpleNamespace(topk_by_layer={1: source_topk})
+        fm.c1_topk_indices = torch.full_like(source_topk, 15)
+        fm.dsv41_win_sparse_indices = torch.tensor(
+            [[[4, 5, -1]], [[8, -1, -1]]], dtype=torch.int32
+        )
+        fm.dsv41_win_topk_length = torch.tensor([[2], [1]], dtype=torch.int32)
+        fm.dsv41_cmp_topk_length_c1 = torch.ones((2, 1), dtype=torch.int32)
+        window = torch.arange(16, dtype=torch.uint8).view(4, 4, 1, 1)
+        compressed = window + 100
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_swa_buffer=lambda layer: window,
+            get_compress_buffer=lambda layer, index: compressed,
+            layer_mapping={2: SimpleNamespace(compress_layer_id=1)},
+        )
+        layer = SimpleNamespace(
+            layer_id=2, scaling=0.5, _v41f_fused_flashmla_prefill_call=True
+        )
+        q = torch.zeros((2, 64, 8), dtype=torch.bfloat16)
+        output = torch.empty_like(q)
+        captured = {}
+
+        def load(cache, segments, total, out):
+            for block, begin, end, dst in segments.tolist():
+                values = cache[block, begin:end].reshape(-1, 1)
+                out[dst : dst + end - begin].copy_(values.expand(-1, out.shape[1]))
+
+        def attend(query, kv, index, **kwargs):
+            captured["values"] = kv[:, 0, 0].clone()
+            captured["index"] = index.clone()
+            return torch.ones_like(query)
+
+        module = (
+            "sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.load_paged_kv_cache"
+        )
+        with (
+            patch(f"{module}.load_paged_kv_cache", load),
+            patch.object(adapter, "dsv41_flashmla_sparse_prefill", attend),
+            patch.object(adapter, "dsv41_flashmla_mega_prefill") as fused,
+        ):
+            result = backend._dsv41_flashmla_prefill(
+                q, layer, SimpleNamespace(), None, 1, out=output
+            )
+        # Source top-k wins over the last layer's shared attribute. Slot zero
+        # is the harmless gather placeholder for -1 holes.
+        self.assertEqual(captured["values"].tolist(), [0, 4, 5, 8, 102, 105])
+        self.assertEqual(
+            captured["index"][:, :5].tolist(), [[1, 2, -1, 4, -1], [3, -1, -1, 5, -1]]
+        )
+        self.assertEqual(result.dtype, torch.bfloat16)
+        fused.assert_not_called()
+
 
 class TestFailFast(unittest.TestCase):
     def test_missing_modules_raise_with_build_hints(self):

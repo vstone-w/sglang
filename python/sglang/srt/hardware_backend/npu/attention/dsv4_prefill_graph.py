@@ -761,6 +761,15 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                 pos_dst=self.positions[ratio],
                 loc_dst=self.locs[ratio],
             )
+        if backend.use_dsv41_flashmla:
+            # The eager builder already resolved the live causal window to
+            # physical SWA slots, including the decoder-replay floor.
+            self.win_sparse_indices.fill_(-1)
+            self.win_topk_length.zero_()
+            rows = min(self.num_tokens, live.dsv41_win_sparse_indices.shape[0])
+            self.win_sparse_indices[:rows].copy_(live.dsv41_win_sparse_indices[:rows])
+            self.win_topk_length[:rows].copy_(live.dsv41_win_topk_length[:rows])
+            return
         # The floor is the bounded-replay lower bound on each window start.
         _copy_1d(self.win_floor, getattr(live, "dsv41_win_floor", None))
         backend._dsv41_fill_window_buffers(
@@ -780,13 +789,16 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         of the whole dispatch.
         """
         captured = self.kernel_metadata
-        dispatch = backend._dsv41_attention_dispatch_metadata(
-            cu_seqlens_q=self.actual_q_pa,
-            win_lengths=self.win_topk_length,
-            cmp_lengths_by_ratio={
-                ratio: self.cmp_topk_length[ratio] for ratio in self.ratios
-            },
-        ) | backend._dsv41_index_dispatch_metadata(
+        dispatch = {}
+        if not backend.use_dsv41_flashmla:
+            dispatch = backend._dsv41_attention_dispatch_metadata(
+                cu_seqlens_q=self.actual_q_pa,
+                win_lengths=self.win_topk_length,
+                cmp_lengths_by_ratio={
+                    ratio: self.cmp_topk_length[ratio] for ratio in self.ratios
+                },
+            )
+        dispatch |= backend._dsv41_index_dispatch_metadata(
             cu_seqlens_q=self.actual_q_pa,
             kv_lens=self.actual_kv,
             positions=self.positions_token,

@@ -3645,6 +3645,78 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
         self.assertIs(state.topk_by_layer[4], second)
 
 
+class TestV41FlashmlaPrefillGraph(unittest.TestCase):
+    def test_refresh_keeps_physical_windows_and_only_builds_index_dispatch(self):
+        backend = _v41_prefill_backend()
+        backend.use_dsv41_flashmla = True
+        backend._dsv41_attention_dispatch_metadata = MagicMock(
+            side_effect=AssertionError("FlashMLA must not build MQSMLA dispatch")
+        )
+
+        def seed(extent, slots):
+            fm = _v41_prefill_seed(
+                num_tokens=extent,
+                extent=extent,
+                prefix=128,
+                block_tables=torch.tensor([[3, 4]], dtype=torch.int32),
+            )
+            fm.kernel_metadata = {
+                key: value for key, value in fm.kernel_metadata.items() if "qli" in key
+            }
+            fm.dsv41_win_sparse_indices = torch.full(
+                (extent, 1, 128), -1, dtype=torch.int32
+            )
+            fm.dsv41_win_sparse_indices[:, 0, 0] = torch.tensor(slots)
+            fm.dsv41_win_topk_length = torch.ones((extent, 1), dtype=torch.int32)
+            return fm
+
+        capture = seed(4, [512, 513, 514, 515])
+        backend._dsv4_is_v41_model = True
+        backend.request_window = None
+        backend._activate_request_window = MagicMock()
+        backend.init_forward_metadata = lambda batch: setattr(
+            backend, "forward_metadata", capture
+        )
+        capture_batch = _v41_prefill_batch(
+            positions=[0, 1, 2, 3], out_cache_loc=[512, 513, 514, 515]
+        )
+        capture_batch.can_run_tbo = False
+        metadata = backend.init_forward_metadata_for_breakable_cuda_graph_capture(
+            capture_batch
+        )
+        state = metadata.dsv4_prefill_graph_state
+        self.assertIsInstance(state, Dsv41PrefillGraphMetadata)
+        self.assertIs(metadata, capture)
+        pointer = capture.dsv41_win_sparse_indices.data_ptr()
+        live = seed(2, [900, 901])
+        backend.init_forward_metadata = lambda batch: setattr(
+            backend, "forward_metadata", live
+        )
+        backend._dsv41_prefill_gather = {"stale": object()}
+        capture.dsv41_paged_swa_plan = object()
+        capture._dsv41_win_only_prefill_memo = object()
+        replay_batch = _v41_prefill_batch(
+            positions=[128, 129], out_cache_loc=[512, 513]
+        )
+        replay_batch.can_run_tbo = False
+        backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
+            capture, replay_batch
+        )
+        self.assertIs(backend.forward_metadata, capture)
+        self.assertIsNone(capture.dsv41_paged_swa_plan)
+        self.assertIsNone(capture._dsv41_win_only_prefill_memo)
+        self.assertEqual(backend._dsv41_prefill_gather, {})
+        self.assertEqual(capture.dsv41_win_sparse_indices.data_ptr(), pointer)
+        self.assertEqual(
+            capture.dsv41_win_sparse_indices[:, 0, 0].tolist(), [900, 901, -1, -1]
+        )
+        self.assertEqual(capture.dsv41_win_topk_length[:, 0].tolist(), [1, 1, 0, 0])
+        self.assertEqual(
+            set(capture.kernel_metadata), {"c1a_qli_metadata", "c2a_qli_metadata"}
+        )
+        backend._dsv41_attention_dispatch_metadata.assert_not_called()
+
+
 class TestV41TopkSourceResolution(unittest.TestCase):
     """Consumer layers read the last same-ratio index source's top-k."""
 

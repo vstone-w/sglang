@@ -2046,6 +2046,8 @@ class MQALayer(MqaAttentionBase):
         return bool(getattr(self.attn_mqa, "_v41f_fused_flashmla", False)) and bool(
             forward_batch.forward_mode.is_extend_without_speculative()
             and not is_cp_active(forward_batch)
+            # BCG's attention break writes BF16 into a captured output buffer.
+            and not is_in_breakable_cuda_graph()
             # The replay tail already consumes decode-shaped (fp8, sf) pairs
             # through the bare kernel; leave the captured tail graphs alone.
             and not in_replay_tail_graph()
@@ -3707,6 +3709,7 @@ class MQALayer(MqaAttentionBase):
                     deepseek_v4_attention_with_output
                     if _is_npu
                     and attn_backend.use_captured_forward_metadata_for_breakable_cuda_graph
+                    and not attn_backend.use_dsv41_flashmla
                     and not in_replay_tail_graph()
                     else bcg_deepseek_v4_attention_with_output
                 )
