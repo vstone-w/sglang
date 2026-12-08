@@ -3011,7 +3011,8 @@ class LowRatioCompressAscendBackendMixin:
         forward_batch: ForwardBatch,
         attn_sink: Optional[torch.Tensor],
         compress_ratio: int,
-        out: Optional[torch.Tensor] = None,
+        out: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """The V4.1 attention body: window side always, compressed side when
         ``compress_ratio > 0``. ``out`` lets a caller hand over the destination
@@ -3022,7 +3023,9 @@ class LowRatioCompressAscendBackendMixin:
         pool = self.token_to_kv_pool
         if not is_npu_arch35():
             metadata = fm.kernel_metadata.get(
-                "win_metadata" if compress_ratio == 0 else f"c{compress_ratio}a_metadata"
+                "win_metadata"
+                if compress_ratio == 0
+                else f"c{compress_ratio}a_metadata"
             )
             if metadata is None:
                 raise RuntimeError(
@@ -3080,7 +3083,13 @@ class LowRatioCompressAscendBackendMixin:
         mode = getattr(forward_batch, "forward_mode", None)
         if mode is not None and mode.is_extend_without_speculative():
             attn_out = self._dsv41_flashmla_prefill(
-                q, layer, forward_batch, attn_sink, compress_ratio, out=out
+                q,
+                layer,
+                forward_batch,
+                attn_sink,
+                compress_ratio,
+                out=out,
+                positions=positions,
             )
         else:
             attn_out = self._dsv41_flashmla_decode(
@@ -3296,7 +3305,8 @@ class LowRatioCompressAscendBackendMixin:
         attn_sink: Optional[torch.Tensor],
         compress_ratio: int,
         *,
-        out: torch.Tensor | None = None,
+        out: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """A5 prefill: gather both pools into one BF16 buffer + sparse_fwd.
 
@@ -3318,6 +3328,8 @@ class LowRatioCompressAscendBackendMixin:
         gathered buffer and combined index feed the fused Q-norm + Q-RoPE +
         sparse attention + O-RoPE + O FP8 cast kernel instead, which returns
         the per-32 ``(fp8, sf)`` pair the v41f o projections consume.
+        A tuple ``out`` explicitly selects this contract for a graph replay;
+        its ``positions`` argument comes from the captured model inputs.
         """
         from sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter import (
             dedup_slots,
@@ -3530,7 +3542,9 @@ class LowRatioCompressAscendBackendMixin:
                 getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}")[:t].reshape(-1)
                 == 0
             )
-        if out is None and getattr(layer, "_v41f_fused_flashmla_prefill_call", False):
+        if isinstance(out, tuple) or (
+            out is None and getattr(layer, "_v41f_fused_flashmla_prefill_call", False)
+        ):
             from sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter import (
                 dsv41_flashmla_mega_prefill,
             )
@@ -3539,7 +3553,11 @@ class LowRatioCompressAscendBackendMixin:
                 attention_q,
                 kv=kv,
                 kv_index=kv_index,
-                positions=getattr(layer, "_v41f_positions", forward_batch.positions)[:t],
+                positions=(
+                    positions
+                    if positions is not None
+                    else getattr(layer, "_v41f_positions", forward_batch.positions)
+                )[:t],
                 cos_sin_cache=layer._v41f_cos_sin,
                 sinks=self._dsv41_attention_sinks(
                     attn_sink, q.device, int(self._dsv4_q_head_num)
@@ -7261,7 +7279,8 @@ class DeepseekV4AscendAttnBackend(
         compress_ratio: int = 0,
         attn_sink: Optional[torch.Tensor] = None,
         save_kv_cache: bool = True,
-        out: Optional[torch.Tensor] = None,
+        out: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # Generation-exclusive: V4.1 declares compress_ratios in (0, 1, 2),
         # V4 in (0, 4, 128); mixing them would route a ratio to an operator
@@ -7292,7 +7311,13 @@ class DeepseekV4AscendAttnBackend(
             # are FlashMLA-only (the V4 ``_forward_swa`` body cannot read
             # that pool layout).
             result = self._forward_low_ratio_attention(
-                q, layer, forward_batch, attn_sink, compress_ratio, out=out
+                q,
+                layer,
+                forward_batch,
+                attn_sink,
+                compress_ratio,
+                out=out,
+                positions=positions,
             )
         elif compress_ratio == 0:
             result = self._forward_swa(q, layer, forward_batch, attn_sink)

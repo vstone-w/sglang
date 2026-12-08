@@ -938,6 +938,36 @@ bcg_deepseek_v4_attention_with_output = eager_on_graph(True)(
 )
 
 
+@eager_on_graph
+def deepseek_v4_flashmla_prefill_with_mxfp8_output(
+    query, positions, output, scale, layer_id, compress_ratio, attn_sink
+) -> None:
+    context = get_tc_piecewise_forward_context()
+    forward_batch = context.forward_batch
+    rows = min(forward_batch.global_num_token_non_padded_cpu, query.shape[0])
+    if rows:
+        # The explicit output pair keeps the fused contract on replay even
+        # after an eager forward has changed the layer's per-call bindings.
+        data, sf = get_attn_backend().forward(
+            q=query[:rows],
+            k=query[:rows],
+            v=query[:rows],
+            layer=context.attention_layers[layer_id],
+            forward_batch=forward_batch,
+            compress_ratio=compress_ratio,
+            attn_sink=attn_sink,
+            save_kv_cache=False,
+            out=(output[:rows], scale[:rows]),
+            positions=positions[:rows],
+        )
+        output[:rows].copy_(data)
+        scale[:rows].copy_(sf)
+    if rows < output.shape[0]:
+        # NPU fill kernels operate on the byte view of an FP8 payload.
+        output[rows:].view(torch.int8).zero_()
+        scale[rows:].zero_()
+
+
 def deepseek_v4_mega_attention_with_output(layer, query, output, attn_sink) -> None:
     forward_batch = get_tc_piecewise_forward_context().forward_batch
     real_num_tokens = forward_batch.global_num_token_non_padded_cpu
@@ -2046,8 +2076,6 @@ class MQALayer(MqaAttentionBase):
         return bool(getattr(self.attn_mqa, "_v41f_fused_flashmla", False)) and bool(
             forward_batch.forward_mode.is_extend_without_speculative()
             and not is_cp_active(forward_batch)
-            # BCG's attention break writes BF16 into a captured output buffer.
-            and not is_in_breakable_cuda_graph()
             # The replay tail already consumes decode-shaped (fp8, sf) pairs
             # through the bare kernel; leave the captured tail graphs alone.
             and not in_replay_tail_graph()
@@ -3675,7 +3703,36 @@ class MQALayer(MqaAttentionBase):
         else:
             attn_q = q_padded if q_padded is not None else q
             save_kv_cache = False
-            if tail_attention is not None:
+            if (
+                self.attn_mqa._v41f_fused_flashmla_prefill_call
+                and is_in_breakable_cuda_graph()
+            ):
+                rows = attn_q.shape[0]
+                groups = self.n_local_groups
+                width = self.n_local_heads * self.attn_mqa.v_head_dim // groups
+                data = torch.empty(
+                    (rows, groups, width),
+                    dtype=torch.float8_e4m3fn,
+                    device=attn_q.device,
+                )
+                # Match the fused kernel's MN-major packed UE8M0 layout.
+                scale = torch.empty_strided(
+                    (rows, groups, width // 64),
+                    (1, rows * (width // 64), rows),
+                    dtype=torch.int16,
+                    device=attn_q.device,
+                )
+                deepseek_v4_flashmla_prefill_with_mxfp8_output(
+                    attn_q,
+                    positions,
+                    data,
+                    scale,
+                    self.attn_mqa.layer_id,
+                    self.compress_ratio,
+                    attn_sink,
+                )
+                o = (data, scale)
+            elif tail_attention is not None:
                 o = attn_q.new_empty(
                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim), dtype=x.dtype
                 )

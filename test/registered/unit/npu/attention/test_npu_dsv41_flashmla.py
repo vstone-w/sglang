@@ -587,6 +587,70 @@ class TestWindowPhysicalization(unittest.TestCase):
 
 
 class TestPagedPrefillGather(unittest.TestCase):
+    def test_graph_output_pair_selects_fusion_and_live_positions(self):
+        backend = dsv4_backend.DeepseekV4AscendAttnBackend.__new__(
+            dsv4_backend.DeepseekV4AscendAttnBackend
+        )
+        backend.forward_metadata = SimpleNamespace()
+        backend.use_dsv41_flashmla = True
+        backend._dsv4_has_low_ratio = True
+        backend._activate_request_window = MagicMock()
+        backend._dsv4_q_head_num = 64
+        backend._dsv41_query_row_count = lambda batch: None
+        fm = backend.forward_metadata
+        fm.dsv41_win_sparse_indices = torch.tensor(
+            [[[4, -1]], [[4, 5]]], dtype=torch.int32
+        )
+        fm.dsv41_win_topk_length = torch.tensor([[1], [2]], dtype=torch.int32)
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_swa_buffer=lambda layer: torch.zeros((4, 4, 1, 528), dtype=torch.uint8)
+        )
+        q = torch.zeros((2, 64, 512), dtype=torch.bfloat16)
+        output = (
+            torch.empty((2, 8, 4096), dtype=torch.float8_e4m3fn),
+            torch.empty((2, 8, 64), dtype=torch.int16),
+        )
+        positions = torch.tensor([101, 102])
+        layer = SimpleNamespace(
+            layer_id=2,
+            scaling=0.5,
+            _v41f_fused_flashmla_prefill_call=False,
+            _v41f_positions=torch.tensor([77, 88]),
+            _v41f_cos_sin=torch.empty(0),
+        )
+        module = (
+            "sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.load_paged_kv_cache"
+        )
+        with (
+            patch(f"{module}.load_paged_kv_cache"),
+            patch.object(adapter, "dsv41_flashmla_sparse_prefill") as bare,
+            patch.object(
+                adapter, "dsv41_flashmla_mega_prefill", return_value=output
+            ) as fused,
+        ):
+            batch = SimpleNamespace(
+                positions=torch.tensor([1, 2]),
+                forward_mode=SimpleNamespace(
+                    is_idle=lambda: False,
+                    is_extend_without_speculative=lambda: True,
+                ),
+            )
+            result = backend.forward(
+                q,
+                q,
+                q,
+                layer,
+                batch,
+                save_kv_cache=False,
+                out=output,
+                positions=positions,
+            )
+        self.assertIs(result[0], output[0])
+        self.assertIs(result[1], output[1])
+        self.assertIs(fused.call_args.args[0], q)
+        self.assertEqual(fused.call_args.kwargs["positions"].tolist(), [101, 102])
+        bare.assert_not_called()
+
     def test_graph_consumer_gathers_its_sources_topk_and_returns_bf16(self):
         backend = _physicalize_backend(page_size=4)
         backend._dsv4_q_head_num = 64

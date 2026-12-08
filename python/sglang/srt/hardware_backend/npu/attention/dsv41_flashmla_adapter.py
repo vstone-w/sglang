@@ -217,8 +217,23 @@ def dedup_slots(
     uniq = torch.unique(safe)
     keep = uniq != sentinel
     unique_slots = uniq[keep].to(torch.int32)
-    query = safe.clamp_max(sentinel - 1)
-    remapped = torch.searchsorted(unique_slots.to(torch.int64), query).to(torch.int32)
+    # Inverse permutation by scatter/gather over the pool-sized scratch, not
+    # torch.searchsorted. The query side is rows x top-k (millions of entries at
+    # a 2048 prefill chunk) while the slot set is a few thousand, so searchsorted
+    # cost ~8.8 ms per call -- about two thirds of the prefill kernel time -- to
+    # invert a permutation that one scatter plus one gather resolves in O(n).
+    slots_i64 = unique_slots.to(torch.int64)
+    mark = scratch[:sentinel]
+    mark.index_copy_(
+        0,
+        slots_i64,
+        torch.arange(
+            int(unique_slots.numel()), dtype=mark.dtype, device=mark.device
+        ),
+    )
+    remapped = mark[safe.clamp_max(sentinel - 1)]
+    # Leave the persistent scratch zeroed for the next caller.
+    mark.index_fill_(0, slots_i64, 0)
     remapped = torch.where(
         safe == sentinel, torch.full_like(remapped, -1), remapped
     )

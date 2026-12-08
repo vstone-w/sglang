@@ -3646,6 +3646,54 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
 
 
 class TestV41FlashmlaPrefillGraph(unittest.TestCase):
+    def test_exact_bucket_reuses_eager_index_dispatch(self):
+        backend = _v41_prefill_backend()
+        backend.use_dsv41_flashmla = True
+
+        def seed(extent):
+            fm = _v41_prefill_seed(
+                num_tokens=extent,
+                extent=extent,
+                prefix=128,
+                block_tables=torch.tensor([[3, 4]], dtype=torch.int32),
+            )
+            fm.kernel_metadata = {
+                key: value for key, value in fm.kernel_metadata.items() if "qli" in key
+            }
+            fm.dsv41_win_sparse_indices = torch.full(
+                (extent, 1, 128), -1, dtype=torch.int32
+            )
+            fm.dsv41_win_topk_length = torch.zeros((extent, 1), dtype=torch.int32)
+            return fm
+
+        capture = seed(4)
+        state = Dsv41PrefillGraphMetadata.allocate(
+            backend=backend, seed=capture, num_tokens=4
+        )
+        dispatch = MagicMock(wraps=backend._dsv41_index_dispatch_metadata)
+        backend._dsv41_index_dispatch_metadata = dispatch
+        live = seed(4)
+        for tensor in live.kernel_metadata.values():
+            tensor.fill_(17)
+        state.refresh(
+            backend=backend,
+            live=live,
+            forward_batch=_v41_prefill_batch(
+                positions=[128, 129, 130, 131], out_cache_loc=[512, 513, 514, 515]
+            ),
+        )
+        dispatch.assert_not_called()
+        for tensor in capture.kernel_metadata.values():
+            self.assertTrue((tensor == 17).all())
+        state.refresh(
+            backend=backend,
+            live=seed(2),
+            forward_batch=_v41_prefill_batch(
+                positions=[128, 129], out_cache_loc=[512, 513]
+            ),
+        )
+        dispatch.assert_called_once()
+
     def test_refresh_keeps_physical_windows_and_only_builds_index_dispatch(self):
         backend = _v41_prefill_backend()
         backend.use_dsv41_flashmla = True

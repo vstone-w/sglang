@@ -725,7 +725,22 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             None if cycle_table is None else cycle_table[: self.max_reqs],
         )
 
-        self._refresh_dispatch_metadata(backend)
+        if (
+            not capture
+            and backend.use_dsv41_flashmla
+            and self.window_layout is None
+            and live.dsv41_win_sparse_indices.shape[0] == self.num_tokens
+            and live.actual_seq_lengths_q_pa.numel() == self.max_reqs + 1
+            and self.kernel_metadata.keys() <= live.kernel_metadata.keys()
+        ):
+            # An exact bucket already has capacity-sized eager index dispatch.
+            # Reuse it instead of launching the metadata producers twice.
+            self._copy_kernel_metadata(
+                {key: live.kernel_metadata[key] for key in self.kernel_metadata},
+                strict=True,
+            )
+        else:
+            self._refresh_dispatch_metadata(backend)
 
     def _refresh_request_window(self, backend, live: ForwardMetadata) -> None:
         layout = self.window_layout
