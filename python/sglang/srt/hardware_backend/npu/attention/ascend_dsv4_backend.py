@@ -5056,6 +5056,7 @@ class DeepseekV4AscendAttnBackend(
         # extend layout; the captured scatter reads it by address.
         self.prefill_graph_replay_batch: Optional[ForwardBatch] = None
         self.prefill_graph_prepared_tail: Optional[ForwardMetadata] = None
+        self.prefill_graph_active_tail: Optional[LateLayerTail] = None
         self._prefill_tail_graph_metadata: dict[tuple, Dsv41PrefillGraphMetadata] = {}
         self.tail_attention_uses_fixed_metadata = False
         self.prefill_graph_late_layer_saved: Optional[tuple] = None
@@ -7798,6 +7799,7 @@ class DeepseekV4AscendAttnBackend(
         finally:
             self.prefill_graph_replay_batch = None
             self.prefill_graph_prepared_tail = None
+            self.prefill_graph_active_tail = None
             self.prefill_graph_late_layer_saved = None
             self.tail_source_kv_layer_id = None
 

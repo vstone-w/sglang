@@ -1895,7 +1895,8 @@ class EngramEmbedding(nn.Module):
         if self._column_exchange_phase == "prefill":
             if (
                 not forward_batch.is_extend_in_batch
-                or forward_batch.dp_padding_mode is not DpPaddingMode.SUM_LEN
+                or forward_batch.dp_padding_mode
+                not in (DpPaddingMode.SUM_LEN, DpPaddingMode.MAX_LEN)
             ):
                 return 0
         elif live_rows is None and padded_rows is None:

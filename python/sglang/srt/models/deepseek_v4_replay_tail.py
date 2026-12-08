@@ -1090,11 +1090,20 @@ def _enter_eager_tail_in_prefill_graph(
     if is_npu():
         prepared = backend.prefill_graph_prepared_tail
         backend.prefill_graph_prepared_tail = None
-    backend.tail_forward_metadata = (
+    tail_meta = (
         prepared
         if prepared is not None
         else backend._build_late_layer_tail_metadata(forward_batch)
     )
+    backend.tail_forward_metadata = tail_meta
+    if (
+        is_npu()
+        and backend.prefill_graph_replay_batch is not None
+        and not get_flags().dp.capturing_prefill_graph
+    ):
+        backend.prefill_graph_active_tail = getattr(
+            tail_meta, "late_layer_tail", None
+        )
     try:
         saved = backend.enter_late_layer_tail(forward_batch)
     finally:
