@@ -806,6 +806,17 @@ def summarize(
         # Match DeepInfer's DP0 reporting, normalized by its attention-group size.
         "prefill_tokens_per_s_per_device": per_device_tps,
         "prefill_tokens_per_s_per_gpu": per_device_tps,
+        # Spread across DP ranks (pure post-processing of the already-collected per-rank
+        # spans, so it costs nothing at run time).  Reported next to the DP0 figure so a
+        # single slow rank cannot hide behind the default口径.
+        "prefill_tokens_per_s_per_rank_min": min(per_rank) / devices_per_rank,
+        "prefill_tokens_per_s_per_rank_max": max(per_rank) / devices_per_rank,
+        "prefill_tokens_per_s_per_rank_min_dp": int(
+            min(range(len(per_rank)), key=lambda i: per_rank[i])
+        ),
+        "prefill_tokens_per_s_per_rank_max_dp": int(
+            max(range(len(per_rank)), key=lambda i: per_rank[i])
+        ),
     }
     if steady_ttfts_ms:
         out.update(
