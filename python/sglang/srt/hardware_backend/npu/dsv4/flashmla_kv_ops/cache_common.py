@@ -39,7 +39,7 @@ class KVCacheFormat:
     def __post_init__(self) -> None:
         assert self.quantized_dtype in ("e2m1", "e4m3")
         assert self.quantized_elements > 0 and self.elements_per_sf > 0
-        assert self.sf_format in ("ue8m0", "e4m3")
+        assert self.sf_format in ("ue8m0", "e4m3", "bf16")
         if self.do_cast and not self.token_interleaved:
             raise ValueError("Main/SWA KV caches must be token-interleaved")
 
@@ -62,6 +62,7 @@ class KVCacheFormat:
         return {
             "ue8m0": torch.uint8,
             "e4m3": torch.float8_e4m3fn,
+            "bf16": torch.bfloat16,
         }[self.sf_format]
 
     @property

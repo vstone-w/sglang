@@ -205,6 +205,9 @@ from sglang.srt.models.deepseek_v4_platform_stage import (
     forward_layer_fused_boundary,
     fused_boundary_attn_input,
 )
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_fused_row import (
+    try_fused_row as _fused_row_try,
+)
 from sglang.srt.models.deepseek_v4_replay_tail import (
     DecoderReplayTail,
     bcg_tail_kv_store,
@@ -3294,19 +3297,42 @@ class MQALayer(MqaAttentionBase):
                     reported.add(x.shape[0])
             else:
                 kv, _ = self.wkv(x)
-            kv = self.kv_norm(kv)
-
             cos4, sin4 = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                q,
-                kv.unsqueeze(1),
-                cos4,
-                sin4,
-                qk_nope_dim=self.qk_nope_head_dim,
-            )
-            kv_for_cache = kv
+            _fused_row_done = False
+            if not in_replay_tail_graph() and not use_cp:
+                _fused_row_done = _fused_row_try(
+                    attn_backend.token_to_kv_pool,
+                    self.layer_id,
+                    attn_backend.get_swa_out_cache_loc(forward_batch),
+                    kv,
+                    self.kv_norm.weight,
+                    self.eps,
+                    positions,
+                    cos4,
+                    sin4,
+                    self.qk_nope_head_dim,
+                )
+            if _fused_row_done:
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    q,
+                    None,
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
+                kv_for_cache = None
+            else:
+                kv = self.kv_norm(kv)
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    q,
+                    kv.unsqueeze(1),
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
+                kv_for_cache = kv
             if use_cp:
                 kv_for_cache = cp_gather_full_sequence_states(
                     kv.contiguous(),
@@ -3318,7 +3344,7 @@ class MQALayer(MqaAttentionBase):
                     tail_attention = _NPUTailAttentionInputs(kv_for_cache, q_lora)
                 else:
                     bcg_tail_npu_kv_store(self.layer_id, kv_for_cache)
-            else:
+            elif not _fused_row_done:
                 attn_backend.store_cache(
                     layer_id=self.layer_id,
                     swa_k=kv_for_cache,
