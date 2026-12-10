@@ -550,6 +550,18 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
                                     S.vsts(scale_ub[i * 64], sf)
                             S.mem_bar("VST_VLD")
                             quant_mask = S.pset(32)
+                            if cache_sf_format == "bf16":
+                                _lane32 = S.vci(0, T.int32)
+                                _fpos = S.vsub(
+                                    S.vshls(_lane32, 1),
+                                    S.vand(_lane32, S.vdup(1, T.int32)),
+                                )
+                                _bf16_idx8 = T.reinterpret(_fpos, "uint8x256")
+                                _bf16_sf_mask = S.vcmps(
+                                    T.reinterpret(S.vci(0, T.int32), "uint32x64"),
+                                    sf_storage * 2,
+                                    op="lt",
+                                )
                             for h in T.serial(T.uint16(act_rows)):
                                 if return_quant or store_cache:
                                     sf_row = S.alloc_var(T.uint32)
@@ -601,25 +613,14 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
                                         # bf16 scale word per group: w = e << 7 (zero mantissa).
                                         # _w32 puts w in the low 16 bits of each 32-bit lane, so the
                                         # byte view is [lo, hi, 0, 0] per lane; gather 0,1,4,5,8,9...
-                                        # to compact the pairs and PK4_B32 packs them into 32 contiguous
-                                        # bytes (same primitive the ue8m0 path uses).
-                                        _lane32 = T.simd.vci(0, T.int32)
-                                        _fpos = S.vsub(
-                                            S.vshls(_lane32, 1),
-                                            S.vand(_lane32, S.vdup(1, T.int32)),
-                                        )
-                                        _idx8 = T.reinterpret("uint8x256", _fpos)
+                                        # into byte 0 of 32 lanes and PK4_B32 packs 32 contiguous bytes.
                                         _w32 = S.vshls(T.reinterpret(sf_row, "uint32x64"), 7)
-                                        _b8 = T.reinterpret("uint8x256", _w32)
-                                        _packed = S.vselr(_b8, _idx8)
+                                        _b8 = T.reinterpret(_w32, "uint8x256")
+                                        _packed = S.vselr(_b8, _bf16_idx8)
                                         S.vsts(
                                             sf_ub[h, sf_offset],
-                                            T.reinterpret("uint8x256", _packed),
-                                            S.vcmps(
-                                                T.reinterpret(S.vci(0, T.int32), "uint32x64"),
-                                                sf_storage * 4,
-                                                op="lt",
-                                            ),
+                                            T.reinterpret(_packed, "uint8x256"),
+                                            _bf16_sf_mask,
                                             dist="PK4_B32",
                                             extent=sf_storage * 2,
                                         )

@@ -149,6 +149,7 @@ def make_kv_quant_impl(
     round_sf: bool = True,
     group32_layout: Literal["dense", "sparse", "gather"] = "dense",
     packed_main: bool = False,
+    native_mx_ceil: bool = False,
 ) -> tuple[Any, Any, Any]:
     """Build macros consuming two fp32 registers holding 128 BF16 values.
 
@@ -178,7 +179,15 @@ def make_kv_quant_impl(
     fp4_e4m3_scale = is_fp4 and sf_format == "e4m3"
     group_shift = (group_size // 2).bit_length() - 1
     quant_max = FLOAT4_E2M1_MAX if is_fp4 else FLOAT8E4M3_MAX
-    compute_scale = make_kv_scale_impl(is_fp4, sf_format, use_reciprocal_lut, group_size=group_size, round_sf=round_sf)
+    quant_sf_format = "ue8m0" if sf_format == "bf16" else sf_format
+    compute_scale = make_kv_scale_impl(
+        is_fp4,
+        quant_sf_format,
+        use_reciprocal_lut,
+        group_size=group_size,
+        round_sf=round_sf,
+        native_mx_ceil=native_mx_ceil,
+    )
 
     @T.macro
     def compute_amax(even: Any, odd: Any):

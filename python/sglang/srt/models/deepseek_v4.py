@@ -206,6 +206,8 @@ from sglang.srt.models.deepseek_v4_platform_stage import (
     fused_boundary_attn_input,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_fused_row import (
+    enabled as _fused_row_enabled,
+    prime_fused_row as _fused_row_prime,
     try_fused_row as _fused_row_try,
 )
 from sglang.srt.models.deepseek_v4_replay_tail import (
@@ -3301,18 +3303,31 @@ class MQALayer(MqaAttentionBase):
                 forward_batch, positions, q.dtype, inverse=False
             )
             _fused_row_done = False
-            if not in_replay_tail_graph() and not use_cp:
+            if _fused_row_enabled() and not in_replay_tail_graph() and not use_cp:
+                _swa_loc_i32_fn = getattr(
+                    attn_backend, "get_swa_out_cache_loc_i32", None
+                )
+                _swa_loc = (
+                    _swa_loc_i32_fn(forward_batch, int(kv.shape[0]))
+                    if _swa_loc_i32_fn is not None
+                    else attn_backend.get_swa_out_cache_loc(forward_batch)
+                )
                 _fused_row_done = _fused_row_try(
                     attn_backend.token_to_kv_pool,
                     self.layer_id,
-                    attn_backend.get_swa_out_cache_loc(forward_batch),
+                    _swa_loc,
                     kv,
                     self.kv_norm.weight,
-                    self.eps,
+                    getattr(
+                        self.kv_norm,
+                        "variance_epsilon",
+                        getattr(self.kv_norm, "eps", self.eps),
+                    ),
                     positions,
                     cos4,
                     sin4,
                     self.qk_nope_head_dim,
+                    freqs_cis=self.freqs_cis,
                 )
             if _fused_row_done:
                 Dsv4NpuRoPE.apply_rotary_mul_inplace(
@@ -6680,11 +6695,33 @@ class DeepseekV4ForCausalLM(
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
 
+        _fused_row_block_sizes = (128,)
+        if _is_npu and _fused_row_enabled():
+            try:
+                from sglang.srt.runtime_context import get_context, get_schedule
+
+                if get_context().is_config_namespace_published("schedule"):
+                    _sched_ps = int(getattr(get_schedule(), "page_size", 128) or 128)
+                    _fused_row_block_sizes = tuple(dict.fromkeys((_sched_ps, 128)))
+            except Exception:
+                pass
         for module in self.modules():
             if isinstance(module, MQALayer):
                 module.setup_mega_attention()
                 module.setup_v41f_wv_o_proj()
                 module.setup_v41f_qkv_lora()
+                if _is_npu and module.is_dsv41 and _fused_row_enabled():
+                    _fused_row_prime(
+                        module.freqs_cis,
+                        eps=float(
+                            getattr(
+                                module.kv_norm,
+                                "variance_epsilon",
+                                getattr(module.kv_norm, "eps", module.eps),
+                            )
+                        ),
+                        block_sizes=_fused_row_block_sizes,
+                    )
 
         if is_nextn:
             return

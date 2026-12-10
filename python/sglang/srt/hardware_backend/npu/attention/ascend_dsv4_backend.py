@@ -7999,9 +7999,51 @@ class DeepseekV4AscendAttnBackend(
                 forward_batch.req_pool_indices, forward_batch.positions
             )
             return ring_row_loc(req, positions, ring)
-        return self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc).to(
-            torch.int64
+        eager_memo = (
+            getattr(metadata, "_eager_swa_out_cache_loc", None)
+            if metadata is not None and not torch.npu.is_current_stream_capturing()
+            else None
         )
+        if eager_memo is not None and eager_memo[0] is out_cache_loc:
+            return eager_memo[1]
+        translated = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+            out_cache_loc
+        ).to(torch.int64)
+        if metadata is not None and not torch.npu.is_current_stream_capturing():
+            setattr(metadata, "_eager_swa_out_cache_loc", (out_cache_loc, translated))
+        return translated
+
+    def get_swa_out_cache_loc_i32(
+        self, forward_batch: ForwardBatch, rows: Optional[int] = None
+    ) -> torch.Tensor:
+        """Per-forward memoized ``int32`` SWA slot mapping reused across all 61 layers."""
+        swa_loc = self.get_swa_out_cache_loc(forward_batch).reshape(-1)
+        metadata = self.forward_metadata
+        capturing = torch.npu.is_current_stream_capturing()
+        if metadata is not None and not capturing:
+            memo = getattr(metadata, "_swa_out_cache_loc_i32_memo", None)
+            if memo is not None and memo[0] is swa_loc and memo[1] == rows:
+                return memo[2]
+        loc_1d = swa_loc
+        if rows is not None and loc_1d.numel() < rows:
+            loc_1d = torch.cat(
+                [
+                    loc_1d,
+                    torch.full(
+                        (rows - loc_1d.numel(),),
+                        -1,
+                        dtype=torch.int32,
+                        device=loc_1d.device,
+                    ),
+                ]
+            )
+        if loc_1d.dtype != torch.int32 or not loc_1d.is_contiguous():
+            loc_i32 = loc_1d.to(torch.int32).contiguous()
+        else:
+            loc_i32 = loc_1d
+        if metadata is not None and not capturing:
+            setattr(metadata, "_swa_out_cache_loc_i32_memo", (swa_loc, rows, loc_i32))
+        return loc_i32
 
     def store_cache(self, *, layer_id: int, swa_k: torch.Tensor, forward_batch):
         pool = self.token_to_kv_pool
