@@ -121,13 +121,13 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
             assert quantized_elements % 64 == 0 and group_size in (32, 64, 128)
         assert _VL_B16 % group_size == 0
         value_dtype = T.float4_e2m1fn if is_fp4 else T.float8_e4m3fn
-        sf_dtype = {"ue8m0": "uint8", "e4m3": "float8_e4m3fn", "fp32": "float32"}[cache_sf_format]
+        sf_dtype = {"ue8m0": "uint8", "e4m3": "float8_e4m3fn", "fp32": "float32", "bf16": "bfloat16"}[cache_sf_format]
     else:
         group_size = 0
         fp4_e4m3_scale = False
         value_dtype = T.float8_e4m3fn
         sf_dtype = "float32"
-    sf_itemsize = 4 if cache_sf_format == "fp32" else 1
+    sf_itemsize = {"fp32": 4, "bf16": 2}.get(cache_sf_format, 1)
 
     batch = T.dynamic("batch")
     rows = batch if input_is_flat else batch * num_heads
@@ -151,7 +151,7 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
     sf_offset = data_bytes if merged_store else 0
     if merged_store:
         assert do_cast and head_dim == 512
-        assert payload_bytes == (288 if is_fp4 else 528)
+        assert payload_bytes in ((288,) if is_fp4 else (528, 544))
     index_sf_row_offset = block_size * data_bytes // sf_storage if store_cache and not merged_store else 0
     num_vec_cores = get_num_vec_cores()
     rstd_impl = make_rstd_impl(head_dim, norm_eps) if do_norm else None
@@ -292,9 +292,12 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
     # format descriptors this kernel adds on top of the KV cache ones.
     reciprocal_lut_enabled = do_cast and is_fp4 and cache_sf_format == "e4m3" and head_dim == 512
     if do_cast:
+        # bf16 scales are the ue8m0 exponent stored as a 16-bit bf16 word: the quantization
+        # arithmetic must be identical to ue8m0, only the store dtype differs.
+        quant_sf_format = "ue8m0" if cache_sf_format == "bf16" else cache_sf_format
         compute_scale = make_kv_scale_impl(
             is_fp4,
-            cache_sf_format,
+            quant_sf_format,
             reciprocal_lut_enabled,
             group_size=group_size,
             round_sf=round_sf,
@@ -303,7 +306,7 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
         compute_amax, _, quantize_value = make_kv_quant_impl(
             is_fp4,
             group_size,
-            cache_sf_format,
+            quant_sf_format,
             reciprocal_lut_enabled,
             round_sf=round_sf,
         )
@@ -341,7 +344,11 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
                 if merged_store:
                     q_ub = T.alloc_shared((heads_per_simd, output_row_bytes * (2 if is_fp4 else 1)), value_dtype)
                     packed_ub = T.view(q_ub, (heads_per_simd, output_row_bytes), T.uint8)
-                    sf_ub = T.view(packed_ub, dtype=sf_dtype)
+                    sf_ub = (
+                        T.view(packed_ub, (heads_per_simd, output_row_bytes), T.uint8)
+                        if cache_sf_format == "bf16"
+                        else T.view(packed_ub, dtype=sf_dtype)
+                    )
                     versions[q_ub] = num_stages
                 else:
                     q_ub = T.alloc_shared((heads_per_simd, quantized_elements), value_dtype)
@@ -590,7 +597,33 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
                                         S.vsts(y_ub[h, p * _VL_B16], fp8_dequantize(quantized, inverse))
                                 if return_quant or store_cache:
                                     sf_mask = S.vcmps(T.reinterpret(S.vci(0, T.int32), "uint32x64"), sf_storage, op="lt")
-                                    if cache_sf_format == "fp32":
+                                    if cache_sf_format == "bf16":
+                                        # bf16 scale word per group: w = e << 7 (zero mantissa).
+                                        # _w32 puts w in the low 16 bits of each 32-bit lane, so the
+                                        # byte view is [lo, hi, 0, 0] per lane; gather 0,1,4,5,8,9...
+                                        # to compact the pairs and PK4_B32 packs them into 32 contiguous
+                                        # bytes (same primitive the ue8m0 path uses).
+                                        _lane32 = T.simd.vci(0, T.int32)
+                                        _fpos = S.vsub(
+                                            S.vshls(_lane32, 1),
+                                            S.vand(_lane32, S.vdup(1, T.int32)),
+                                        )
+                                        _idx8 = T.reinterpret("uint8x256", _fpos)
+                                        _w32 = S.vshls(T.reinterpret(sf_row, "uint32x64"), 7)
+                                        _b8 = T.reinterpret("uint8x256", _w32)
+                                        _packed = S.vselr(_b8, _idx8)
+                                        S.vsts(
+                                            sf_ub[h, sf_offset],
+                                            T.reinterpret("uint8x256", _packed),
+                                            S.vcmps(
+                                                T.reinterpret(S.vci(0, T.int32), "uint32x64"),
+                                                sf_storage * 4,
+                                                op="lt",
+                                            ),
+                                            dist="PK4_B32",
+                                            extent=sf_storage * 2,
+                                        )
+                                    elif cache_sf_format == "fp32":
                                         S.vsts(sf_ub[h, sf_offset], T.reinterpret(sf_row, "float32x64"), sf_mask, extent=sf_storage)
                                     else:
                                         S.vsts(
@@ -693,19 +726,19 @@ def fused_norm_rope_cast_store_kvcache_tl(num_heads: int, head_dim: int, **kwarg
         assert bf16_stage in ("", "norm", "transform")
     else:
         assert cast_fmt in ("e4m3", "e2m1")
-        assert sf_format in ("ue8m0", "e4m3", "fp32")
+        assert sf_format in ("ue8m0", "e4m3", "fp32", "bf16")
         if cast_fmt == "e2m1":
             assert (num_per_channels, round_sf, sf_format) in ((16, False, "e4m3"), (32, True, "ue8m0"))
         else:
             assert num_per_channels in (32, 64, 128)
-            assert sf_format in ("ue8m0", "fp32")
+            assert sf_format in ("ue8m0", "fp32", "bf16")
             assert sf_format != "ue8m0" or round_sf
         if bf16_stage == "cast_back":
             assert cast_fmt == "e4m3"
         if cache_layout is not None:
             assert cache_layout.quantized_elements == head_dim
             # The shared NPU registry already excludes FP32-scale index caches.
-            assert cache_layout.sf_format in ("ue8m0", "e4m3")
+            assert cache_layout.sf_format in ("ue8m0", "e4m3", "bf16")
     do_cast = cast_fmt != ""
     is_fp4 = cast_fmt == "e2m1"
     store_cache = cache_layout is not None

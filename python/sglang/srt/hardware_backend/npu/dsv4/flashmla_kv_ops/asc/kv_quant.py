@@ -173,7 +173,7 @@ def make_kv_quant_impl(
     group then chunk 0,2,1,3; the caller gathers per-chunk inverses and dense SFs.
     """
     assert group_size in (16, 32, 64, 128), "Ascend row quantization only supports group16/32/64/128"
-    assert sf_format in ("ue8m0", "e4m3", "fp32")
+    assert sf_format in ("ue8m0", "e4m3", "fp32", "bf16")
     assert sf_format != "e4m3" or (is_fp4 and group_size == 16)
     fp4_e4m3_scale = is_fp4 and sf_format == "e4m3"
     group_shift = (group_size // 2).bit_length() - 1
