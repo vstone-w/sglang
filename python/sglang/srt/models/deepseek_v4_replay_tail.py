@@ -641,7 +641,7 @@ class DecoderReplayTail:
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]:
         """The graphs' body; mirrors the model loop past the tail switch."""
         if _is_hip:
-            return self._layer_stack_hip(
+            return self._layer_stack_with_hc_state(
                 state,
                 positions=positions,
                 input_ids=input_ids,
@@ -692,7 +692,7 @@ class DecoderReplayTail:
         state = state.materialized(model.layers[self._layer_ids[-1]].hc_cfg)
         return state.residual, state.pre, aux
 
-    def _layer_stack_hip(
+    def _layer_stack_with_hc_state(
         self,
         state: HcState,
         *,
@@ -702,8 +702,8 @@ class DecoderReplayTail:
         forward_batch: ForwardBatch,
         capture_dspark: bool,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]:
-        """The HIP model loop past the tail switch: the fused mHC boundary keeps a
-        layer's FFN post pending for the next one, never past the last layer."""
+        """Pass HcState directly between layers. A fused boundary may defer
+        the FFN post to the next layer, but never beyond the tail."""
         from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
         from sglang.srt.models.deepseek_v4_platform_stage import (
             forward_layer_fused_boundary,
@@ -723,7 +723,7 @@ class DecoderReplayTail:
                 else get_global_expert_distribution_recorder().with_current_layer(i)
             )
             with ctx:
-                if layer.hc_boundary_fused:
+                if _is_hip and layer.hc_boundary_fused:
                     state = forward_layer_fused_boundary(
                         model,
                         i,

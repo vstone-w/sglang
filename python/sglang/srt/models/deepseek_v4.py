@@ -272,6 +272,10 @@ if _is_npu:
     from sgl_kernel_npu.operators import norm as npu_norm_ops
     from sgl_kernel_npu.operators import quant as npu_quant_ops
 
+    from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
+        NPUDecoderReplayTail,
+    )
+
 
 class MhcOps(NamedTuple):
     hc_split_sinkhorn: Callable[..., Any]
@@ -4352,7 +4356,8 @@ class DeepseekV4Model(nn.Module):
             self.late_layer_start is not None and get_lora().enable_lora
         )
         if not self.lora_bounded_replay:
-            self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
+            tail_cls = NPUDecoderReplayTail if _is_npu else DecoderReplayTail
+            self.decoder_replay_tail = tail_cls.maybe_create(self)
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens

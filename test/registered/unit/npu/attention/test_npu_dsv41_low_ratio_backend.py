@@ -30,7 +30,9 @@ from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
 )
 from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv4PrefillGraphMetadata,
+    Dsv41BoundedPrefillGraphMetadata,
     Dsv41PrefillGraphMetadata,
+    NPUDecoderReplayTail,
 )
 from sglang.srt.hardware_backend.npu.dsv4 import (
     dsv4_memory_pool,
@@ -1165,7 +1167,7 @@ class TestWindowIndices(CustomTestCase):
             controller.init_forward(tail_fm, tail_fb)
             self.assertIs(window.layout, fm.request_window_layout)
             tail_fm.late_layer_tail = SimpleNamespace(
-                positions=tail_fb.positions, cp_metadata=None
+                positions=tail_fb.positions, cp_metadata=None, real_rows_count=None
             )
             tail_fm.full_out_cache_loc = tail_fb.out_cache_loc
             backend.enable_decoder_swa_bounded_replay = True
@@ -3747,13 +3749,19 @@ class TestV41PrefillCapability(unittest.TestCase):
         with self._patch():
             self.assertTrue(self._backend()._supports_dsv4_prefill_graph_capture())
 
-    def test_bounded_replay_keeps_window_and_tail_metadata_eager(self):
-        with self._patch():
-            for encoder, decoder in ((True, False), (False, True), (True, True)):
-                backend = self._backend()
-                backend.enable_encoder_swa_bounded_replay = encoder
-                backend.enable_decoder_swa_bounded_replay = decoder
-                self.assertFalse(backend._supports_dsv4_prefill_graph_capture())
+    def test_bounded_replay_admits_prefill_graph_without_cp(self):
+        for encoder, decoder in ((True, False), (False, True), (True, True)):
+            backend = self._backend()
+            backend.enable_encoder_swa_bounded_replay = encoder
+            backend.enable_decoder_swa_bounded_replay = decoder
+            with self._patch(cp=1):
+                self.assertTrue(backend._supports_dsv4_prefill_graph_capture())
+            for kwargs in ({"cp": 2}, {"dcp": 2}):
+                with (
+                    self._patch(**kwargs),
+                    self.assertRaisesRegex(ValueError, "CP/DCP"),
+                ):
+                    backend._supports_dsv4_prefill_graph_capture()
 
     def test_v4_path_is_unchanged(self):
         with self._patch():
@@ -3784,10 +3792,299 @@ class TestV41PrefillCapability(unittest.TestCase):
             self.assertFalse(self._backend()._supports_dsv4_prefill_graph_capture())
 
 
+class TestV41BoundedPrefillGraph(unittest.TestCase):
+    def setUp(self):
+        backend = self.backend = _v41_prefill_backend()
+        backend.bounded_prefill_graph = True
+        backend.enable_encoder_swa_bounded_replay = True
+        backend.enable_decoder_swa_bounded_replay = True
+        backend._is_dspark_draft_worker = False
+        backend.token_to_kv_pool.full_to_swa_index_mapping = None
+        spec = RequestWindowSpec.create(
+            num_slots=4,
+            layers=1,
+            page_size=128,
+            capacity=256,
+            workspace_rows=512,
+            kv_layout=NPUDSV4KVLayout.V41_SWA_FP8,
+        )
+        backend.request_window = NPURequestWindowMemory(spec, device="cpu").view
+        backend.request_window_controller = NPURequestWindowController(
+            window=backend.request_window,
+            page_size=128,
+            sliding_window=128,
+            device=torch.device("cpu"),
+            graph_tokens_per_req=1,
+        )
+
+        def build_main(batch):
+            fm = backend.forward_metadata = _eager_ratio_metadata(batch)
+            backend._set_extend_q_lengths(fm, batch.extend_seq_lens_cpu, "cpu")
+            fm.actual_seq_lengths_kv = batch.seq_lens
+            fm.start_pos = batch.seq_lens - fm.actual_seq_lengths_q
+            fm.seqused = fm.actual_seq_lengths_q
+            fm.dsv4_cycle_state_block_table = batch.req_pool_indices
+            backend.request_window_controller.init_forward(fm, batch)
+            fm.kernel_metadata = backend._compute_kernel_metadata(batch)
+            return fm
+
+        backend._build_npu_forward_metadata = build_main
+
+    def _batch(self, n, bucket=256):
+        non_padded = torch.tensor(n, dtype=torch.int32)
+        return SimpleNamespace(
+            forward_mode=dsv4_backend.ForwardMode.EXTEND,
+            can_run_tbo=False,
+            max_seq_len_override=None,
+            batch_size=1,
+            req_pool_indices=torch.tensor([1]),
+            input_ids=torch.arange(bucket),
+            positions=torch.arange(bucket) + 7,
+            out_cache_loc=torch.arange(bucket) + 135,
+            seq_lens=torch.tensor([n + 7]),
+            seq_lens_cpu=[n + 7],
+            extend_seq_lens_cpu=[n],
+            return_logprob=False,
+            capture_hidden_mode=None,
+            spec_algorithm=None,
+            encoder_swa_row_floor=torch.full((n,), 7),
+            global_num_token_non_padded_cpu=n,
+            global_num_token_non_padded=non_padded,
+            num_token_non_padded=non_padded,
+        )
+
+    def test_long_short_and_idle_reuse_one_bucket(self):
+        backend = self.backend
+        metadata = backend.init_forward_metadata_for_breakable_cuda_graph_capture(
+            self._batch(256)
+        )
+        state = metadata.dsv4_prefill_graph_state
+        self.assertEqual((state.tail.num_tokens, state.num_tokens), (128, 256))
+        self.assertIs(state.tail.full_block_table, state.full_block_table)
+        self.assertIs(state.tail.index_page_tables, state.index_page_tables)
+        captured = state.tail.metadata.request_window_layout
+        idx_buf, pos_buf, scatter_buf = backend._bcg_tail_buffers[:3]
+        count_ptr = None
+        for n in (3, 139):
+            batch = self._batch(n)
+            orig_non_padded = batch.global_num_token_non_padded
+            backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
+                metadata, batch
+            )
+            main = backend.forward_metadata
+            tail = backend.tail_forward_metadata.late_layer_tail
+            live = min(128, n)
+            self.assertEqual(
+                state.metadata.request_window_layout.pos[:n].tolist(),
+                main.request_window_layout.pos.tolist(),
+            )
+            self.assertEqual(tail.token_indices.data_ptr(), idx_buf.data_ptr())
+            self.assertEqual(tail.positions.data_ptr(), pos_buf.data_ptr())
+            self.assertEqual(tail.scatter_indices.data_ptr(), scatter_buf.data_ptr())
+            self.assertEqual(
+                tail.rows(batch.input_ids)[:live].tolist(), list(range(n - live, n))
+            )
+            self.assertEqual(scatter_buf[live:128].tolist(), [256] * (128 - live))
+            backend.prefill_graph_enter_late_layer_tail(batch)
+            self.assertEqual(batch.global_num_token_non_padded_cpu, live)
+            self.assertEqual(
+                captured.pos[:live].tolist(), backend.request_window.layout.pos.tolist()
+            )
+            self.assertFalse(captured.commit_mask[live:].any())
+            self.assertFalse(captured.lengths[live:].any())
+            self.assertEqual(int(batch.global_num_token_non_padded.item()), live)
+            self.assertIs(
+                batch.global_num_token_non_padded,
+                backend._bcg_tail_num_token_non_padded,
+            )
+            self.assertIs(
+                batch.num_token_non_padded,
+                backend._bcg_tail_num_token_non_padded,
+            )
+            if count_ptr is None:
+                count_ptr = backend._bcg_tail_num_token_non_padded.data_ptr()
+            else:
+                self.assertEqual(
+                    backend._bcg_tail_num_token_non_padded.data_ptr(), count_ptr
+                )
+            self.assertEqual(
+                backend.request_window.layout.pos.tolist(),
+                list(range(n + 7 - live, n + 7)),
+            )
+            backend.prefill_graph_exit_late_layer_tail(batch)
+            self.assertIs(backend.request_window.layout, main.request_window_layout)
+            self.assertEqual(batch.global_num_token_non_padded_cpu, n)
+            self.assertIs(batch.global_num_token_non_padded, orig_non_padded)
+            self.assertIs(batch.num_token_non_padded, orig_non_padded)
+        idle = self._batch(0)
+        backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(metadata, idle)
+        self.assertEqual(int(backend._bcg_tail_num_token_non_padded.item()), 0)
+        self.assertEqual(backend._bcg_tail_num_token_non_padded.data_ptr(), count_ptr)
+        self.assertTrue((idx_buf[:128] == 0).all())
+        self.assertTrue((pos_buf[:128] == 0).all())
+        self.assertTrue((scatter_buf[:128] == 256).all())
+        self.assertIsNone(backend.tail_forward_metadata.late_layer_tail)
+        self.assertFalse(captured.commit_mask.any())
+        self.assertFalse(state.metadata.request_window_layout.commit_mask.any())
+        backend.prefill_graph_enter_late_layer_tail(idle)
+        backend.prefill_graph_exit_late_layer_tail(idle)
+        # Smaller buckets slice the same persistent buffers without reallocating.
+        small = backend.init_forward_metadata_for_breakable_cuda_graph_capture(
+            self._batch(64, bucket=64)
+        )
+        small_state = small.dsv4_prefill_graph_state
+        self.assertEqual(
+            (small_state.tail.num_tokens, small_state.num_tokens), (64, 64)
+        )
+        small_tail = backend.tail_forward_metadata.late_layer_tail
+        self.assertEqual(small_tail.token_indices.shape[0], 64)
+        self.assertEqual(small_tail.token_indices.data_ptr(), idx_buf.data_ptr())
+
+    def test_prompt_logprobs_over_tail_capacity_fall_back(self):
+        batch = self._batch(139)
+        batch._original_forward_mode = None
+        batch.seq_lens_cpu = batch.seq_lens
+        self.backend.max_kv_len = 512
+        self.assertTrue(self.backend.can_run_prefill_cuda_graph(batch))
+        batch.return_logprob = True
+        batch.extend_logprob_start_lens_cpu = [0]
+        self.assertFalse(self.backend.can_run_prefill_cuda_graph(batch))
+
+    def test_enter_tail_falls_back_to_local_non_padded_count(self):
+        backend = self.backend
+        metadata = backend.init_forward_metadata_for_breakable_cuda_graph_capture(
+            self._batch(256)
+        )
+        batch = self._batch(139)
+        batch.global_num_token_non_padded = None
+        batch.attn_tp_sequence_sharded = False
+        orig_local = batch.num_token_non_padded
+        backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
+            metadata, batch
+        )
+        backend.prefill_graph_enter_late_layer_tail(batch)
+        self.assertIsNone(batch.global_num_token_non_padded)
+        self.assertIs(
+            batch.num_token_non_padded, backend._bcg_tail_num_token_non_padded
+        )
+        self.assertEqual(int(batch.num_token_non_padded.item()), 128)
+        backend.prefill_graph_exit_late_layer_tail(batch)
+        self.assertIsNone(batch.global_num_token_non_padded)
+        self.assertIs(batch.num_token_non_padded, orig_local)
+
+        sharded = self._batch(139)
+        sharded.global_num_token_non_padded = None
+        sharded.attn_tp_sequence_sharded = True
+        orig_sharded = sharded.num_token_non_padded
+        backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
+            metadata, sharded
+        )
+        backend.prefill_graph_enter_late_layer_tail(sharded)
+        self.assertIsNone(sharded.global_num_token_non_padded)
+        self.assertIs(sharded.num_token_non_padded, orig_sharded)
+        backend.prefill_graph_exit_late_layer_tail(sharded)
+
+    def test_standalone_idle_cold_start_gap_shift_bucket_and_cleanup(self):
+        from contextlib import nullcontext
+
+        backend = self.backend
+        state = Dsv41BoundedPrefillGraphMetadata.standalone(
+            backend, None, num_tokens=256, max_reqs=2
+        )
+        idle = self._batch(0)
+        state.refresh(
+            backend=backend,
+            live=backend._create_forward_metadata(),
+            forward_batch=idle,
+        )
+        self.assertEqual(state.actual_q_pa.tolist(), [0, 1, 1])
+        self.assertEqual(state.actual_kv.tolist(), [1, 0])
+        self.assertTrue(state.kernel_metadata)
+        window = state.metadata.request_window_layout
+        self.assertTrue((window.history_src == backend.request_window.zero_row).all())
+        self.assertFalse(window.commit_mask.any())
+
+        batch = self._batch(139, bucket=139)
+        backend.init_forward_metadata(batch)
+        tail_meta = backend.tail_forward_metadata
+        orig_indices = tail_meta.dsv41_win_sparse_indices
+        history = tail_meta.request_window_layout.history_src.numel()
+        self.assertEqual(history, 128)
+        state.refresh(backend=backend, live=tail_meta, forward_batch=batch)
+        self.assertEqual(state.actual_q_pa.tolist(), [0, 128, 128])
+        self.assertTrue(
+            (window.history_src[history:] == backend.request_window.zero_row).all()
+        )
+        expected = torch.where(
+            orig_indices >= history, orig_indices + 128, orig_indices
+        )
+        self.assertEqual(state.win_sparse_indices[:128].tolist(), expected.tolist())
+        self.assertTrue((state.win_sparse_indices[128:] == -1).all())
+
+        fm = state.bucket_metadata(128, encoder_replay=True)
+        self.assertEqual(fm.request_window_layout.pos.shape[0], 128)
+        self.assertEqual(
+            fm.request_window_layout.pos.data_ptr(), state.positions_token.data_ptr()
+        )
+        self.assertEqual(fm.dsv41_win_sparse_indices.shape[0], 128)
+        self.assertEqual(fm.dsv41_cmp_topk_length_c1.shape[0], 128)
+
+        fake_topk = torch.zeros((128, 1), dtype=torch.int32)
+        fake_blocks = torch.zeros((128, 1), dtype=torch.int32)
+
+        def fake_stack(*args, **kwargs):
+            state.stage_topk(20, fake_topk)
+            backend.forward_metadata.c1_topk_indices = fake_topk
+            backend.forward_metadata.dsv41_candidate_blocks = fake_blocks
+            return torch.zeros((128, 1)), None, []
+
+        tail_batch = self._batch(128, bucket=128)
+        with (
+            patch(
+                "sglang.srt.models.deepseek_v4_replay_tail.get_moe_a2a_backend",
+                return_value=SimpleNamespace(is_none=lambda: True),
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph.get_attn_backend",
+                return_value=backend,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph.get_parallel",
+                return_value=SimpleNamespace(attn_dp_size=1),
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph.get_forward",
+                return_value=SimpleNamespace(scoped=lambda **_: nullcontext()),
+            ),
+        ):
+            tail_runner = NPUDecoderReplayTail(
+                model=SimpleNamespace(),
+                layer_ids=range(20, 21),
+                row_step=128,
+                max_rows=256,
+            )
+            tail_runner._state = state
+            tail_runner._layer_stack_with_hc_state = fake_stack
+            tail_runner._layer_stack(
+                None,
+                positions=torch.arange(128, dtype=torch.int64),
+                forward_batch=tail_batch,
+                input_ids=torch.arange(128),
+                input_ids_global=torch.arange(128),
+                capture_dspark=False,
+            )
+        self.assertEqual(state.topk_by_layer, {})
+        self.assertIsNone(backend.forward_metadata.dsv41_candidate_blocks)
+        self.assertIsNone(backend.forward_metadata.c1_topk_indices)
+        self.assertIsNone(backend.forward_metadata.c2_topk_indices)
+        self.assertEqual(tail_batch.batch_size, 2)
+        self.assertEqual(tail_batch.global_num_tokens_padded_cpu, [128])
+
+
 class TestV41PrefillAdmission(unittest.TestCase):
     def test_mixed_and_over_context_batches_are_rejected(self):
         backend = _low_ratio_backend()
-        backend.max_context_len = 10
+        backend.max_kv_len = 10
         mixed = SimpleNamespace(
             forward_mode=SimpleNamespace(is_mixed=lambda: True, is_idle=lambda: False),
             _original_forward_mode=None,

@@ -1860,7 +1860,9 @@ class DeepseekV4AttnBackend(
             forward_batch, dspark=self.model_runner.spec_algorithm.is_dspark()
         )
 
-    def vote_prefill_cuda_graph(self, batch: ScheduleBatch) -> bool:
+    def vote_prefill_cuda_graph(
+        self, batch: ScheduleBatch, *, dspark: Optional[bool] = None
+    ) -> bool:
         """`can_run_prefill_cuda_graph`'s late-layer tail check judged from the
         schedule batch, for the DP prefill-graph vote: no rank replays the graph
         while another runs the step eagerly."""
@@ -1872,7 +1874,9 @@ class DeepseekV4AttnBackend(
                 req.return_hidden_states_mode == CaptureHiddenMode.FULL
                 for req in batch.reqs
             )
-        ) and not self.model_runner.spec_algorithm.is_dspark()
+        ) and not (
+            self.model_runner.spec_algorithm.is_dspark() if dspark is None else dspark
+        )
         extend_lens = list(batch.extend_lens)
         logprob_start_lens = (
             list(batch.extend_logprob_start_lens) if batch.return_logprob else None

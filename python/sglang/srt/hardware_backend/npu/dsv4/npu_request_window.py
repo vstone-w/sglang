@@ -18,6 +18,9 @@ from sglang.srt.mem_cache.dsv41_request_window import (
     window_layout,
 )
 from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
 from sglang.srt.utils.common import ceil_div
 from sglang.srt.utils.device import async_h2d, rows_where
@@ -107,7 +110,9 @@ class NPURequestWindow(RequestWindow):
         )
         commit_rows = ()
         # Above 8K rows on Ascend 950, compact writes avoid scanning every query per layer.
-        if pos.is_cpu or (host_counts and rows > 8192):
+        if (
+            pos.is_cpu or (host_counts and rows > 8192)
+        ) and not is_in_prefill_graph_scope():
             keep = shared.commit_mask
             if not pos.is_cpu:
                 keep = rows_where(keep, sum(min(n, self.capacity) for n in counts))

@@ -31,6 +31,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
 from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     MAX_PREFILL_GRAPH_REQS,
     Dsv4PrefillGraphMetadata,
+    Dsv41BoundedPrefillGraphMetadata,
     Dsv41PrefillGraphMetadata,
 )
 from sglang.srt.hardware_backend.npu.dsv4.decoder_replay import build_tail, tail_lengths
@@ -664,7 +665,6 @@ class CompressorAscendBackendMixin:
         x: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> None:
-
         ratio = compressor.ratio
         coff = 1 + int(compressor.overlap)
         device = x.device
@@ -1247,7 +1247,6 @@ class C4IndexerAscendBackendMixin:
     def _compute_q_npu(
         self, c4_indexer, q_lora: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
-
         positions = self._cp_local_positions(forward_batch)
         bs = q_lora.shape[0]
         q, _ = c4_indexer.wq_b(q_lora)
@@ -1367,12 +1366,8 @@ class C4IndexerAscendBackendMixin:
 class LowRatioCompressAscendBackendMixin:
     """NPU implementation of the DeepSeek-V4.1 low-ratio (1 / 2) source path.
 
-    Mirrors ``DeepseekV4AttnBackend.forward_low_ratio_sources`` but keeps its own
-    orchestration: ``deepseek_v4_backend`` imports Triton kernels at module scope,
-    and the two generations differ in kernels and cache row formats. Interleaved
-    prefill CP uses full-sequence compression and rank-local index queries.
-    Without CP, the NPU backend can capture sources and attention together
-    in the V4.1 prefill graph once the fixed metadata is complete.
+    Interleaved CP compresses global KV and scores rank-local queries.
+    Bounded replay captures sources and attention against fixed replay windows.
 
     Unlike CUDA, the compress step hands its pre-RoPE ``latent`` to the index
     step, because ``indexer_prologue_k`` projects the index K from that latent.
@@ -3260,6 +3255,10 @@ class DeepseekV4AscendAttnBackend(
     supports_ragged_verify_graph = True
     _is_dsv41_a3_dspark_draft = False
     _dsv41_device_seq_lens = False
+    bounded_prefill_graph = False
+    _bcg_tail_buffers: Optional[tuple] = None
+    _bcg_tail_num_token_non_padded: Optional[torch.Tensor] = None
+    prefill_graph_late_layer_saved: Optional[tuple] = None
 
     def __new__(cls, model_runner=None, *args, **kwargs):
         if (
@@ -3443,6 +3442,10 @@ class DeepseekV4AscendAttnBackend(
             self._dsv4_is_v41_model
             and self.use_captured_forward_metadata_for_breakable_cuda_graph
         )
+        self.bounded_prefill_graph = self.low_ratio_prefill_graph and (
+            self.enable_encoder_swa_bounded_replay
+            or self.enable_decoder_swa_bounded_replay
+        )
         if self.use_captured_forward_metadata_for_breakable_cuda_graph:
             self.prefill_cuda_graph_max_batch_size = MAX_PREFILL_GRAPH_REQS
             logger.info(
@@ -3498,11 +3501,6 @@ class DeepseekV4AscendAttnBackend(
         The caller has already rejected non-arch35 devices; this method owns
         the remaining topology and candidate-spec constraints.
         """
-        if (
-            self.enable_encoder_swa_bounded_replay
-            or self.enable_decoder_swa_bounded_replay
-        ):
-            return False
         parallel = get_parallel()
         if parallel.pp_size != 1:
             raise ValueError(
@@ -3549,9 +3547,16 @@ class DeepseekV4AscendAttnBackend(
             return False
         if forward_batch.forward_mode.is_idle():
             return True
+        if (
+            self.bounded_prefill_graph
+            and self.enable_decoder_swa_bounded_replay
+            and self.late_layer_num_tokens(forward_batch)
+            > self._prefill_graph_tail_capacity()
+        ):
+            return False
         seq_lens_cpu = forward_batch.seq_lens_cpu
         if seq_lens_cpu is not None and seq_lens_cpu.numel():
-            if int(seq_lens_cpu.max()) > int(self.max_context_len):
+            if int(seq_lens_cpu.max()) > int(self.max_kv_len):
                 return False
         return True
 
@@ -3562,11 +3567,30 @@ class DeepseekV4AscendAttnBackend(
             return False
         seq_lens_cpu = batch.seq_lens_cpu
         if seq_lens_cpu is not None and seq_lens_cpu.numel():
-            if int(seq_lens_cpu.max()) > int(self.max_context_len):
+            if int(seq_lens_cpu.max()) > int(self.max_kv_len):
                 return False
+        if self.bounded_prefill_graph:
+            return DeepseekV4AttnBackend.vote_prefill_cuda_graph(
+                self, batch, dspark=self._is_dspark_algorithm
+            )
         return True
 
+    # Share the GPU prefill-graph tail buffer and lifecycle helpers verbatim.
+    _prefill_graph_fits_late_tail = DeepseekV4AttnBackend._prefill_graph_fits_late_tail
+    _prefill_graph_tail_block_rows = (
+        DeepseekV4AttnBackend._prefill_graph_tail_block_rows
+    )
+    _prefill_graph_tail_buffers = DeepseekV4AttnBackend._prefill_graph_tail_buffers
     _late_layer_tail_cp_layout = DeepseekV4AttnBackend._late_layer_tail_cp_layout
+    prefill_graph_enter_late_layer_tail = (
+        DeepseekV4AttnBackend.prefill_graph_enter_late_layer_tail
+    )
+    prefill_graph_exit_late_layer_tail = (
+        DeepseekV4AttnBackend.prefill_graph_exit_late_layer_tail
+    )
+
+    def _prefill_graph_tail_capacity(self) -> int:
+        return MAX_PREFILL_GRAPH_REQS * SWA_WINDOW
 
     def _validate_spec_support(self, spec_algorithm) -> None:
         """The gate for every speculative-decoding constraint of this backend.
@@ -5352,11 +5376,11 @@ class DeepseekV4AscendAttnBackend(
             dspark=self._is_dspark_algorithm,
         )
 
-    def enter_late_layer_tail(self, forward_batch: ForwardBatch) -> tuple:
+    def enter_late_layer_tail(self, forward_batch: ForwardBatch) -> Optional[tuple]:
         tail_metadata = self.tail_forward_metadata
-        assert tail_metadata is not None, "no tail metadata for this forward"
+        if tail_metadata is None or tail_metadata.late_layer_tail is None:
+            return None
         tail = tail_metadata.late_layer_tail
-        assert tail is not None, "tail metadata carries no LateLayerTail"
         assert tail_metadata.full_out_cache_loc is not None, (
             "the NPU tail metadata needs the tail rows' full-pool write locations"
         )
@@ -5366,25 +5390,42 @@ class DeepseekV4AscendAttnBackend(
             forward_batch.attn_cp_metadata = tail.cp_metadata
             set_local_dp_buffer_len(sum(tail.cp_metadata.per_rank_actual_token))
         row_state = None
-        if self._decoder_replay:
+        n = tail.real_rows_count
+        if self._decoder_replay or n is not None:
             fb = forward_batch
             row_state = (
                 fb.global_num_token_non_padded_cpu,
                 fb.global_num_token_non_padded,
                 fb.num_token_non_padded,
-                fb.dp_real_rows_gpu,
+                fb.dp_real_rows_gpu if self._decoder_replay else None,
             )
-            # TP padding participates in collectives but not in routing.
-            n = tail.token_indices.shape[0]
-            fb.global_num_token_non_padded_cpu = min(
-                fb.global_num_token_non_padded_cpu, n
-            )
-            if fb.global_num_token_non_padded is not None:
-                fb.global_num_token_non_padded = (
-                    fb.global_num_token_non_padded.clamp_max(n)
+            if self._decoder_replay:
+                # TP padding participates in collectives but not in routing.
+                n = tail.token_indices.shape[0]
+                fb.global_num_token_non_padded_cpu = min(
+                    fb.global_num_token_non_padded_cpu, n
                 )
-                fb.num_token_non_padded = fb.global_num_token_non_padded
-            fb.dp_real_rows_gpu = None
+                fb.dp_real_rows_gpu = None
+            else:
+                fb.global_num_token_non_padded_cpu = n
+            non_padded = fb.global_num_token_non_padded
+            if non_padded is None and not getattr(
+                fb, "attn_tp_sequence_sharded", False
+            ):
+                # Prefill graph replay populates only the local count slot.
+                non_padded = fb.num_token_non_padded
+            if non_padded is not None:
+                if self._decoder_replay:
+                    bound = non_padded.clamp_max(n)
+                else:
+                    # The graph reads the same count buffer on every replay.
+                    bound = torch.clamp(
+                        non_padded, max=n, out=self._bcg_tail_num_token_non_padded
+                    )
+                    self._bcg_tail_num_token_non_padded = bound
+                if fb.global_num_token_non_padded is not None:
+                    fb.global_num_token_non_padded = bound
+                fb.num_token_non_padded = bound
         saved = (
             self.forward_metadata,
             forward_batch.positions,
@@ -5399,7 +5440,12 @@ class DeepseekV4AscendAttnBackend(
         self._activate_request_window()
         return saved
 
-    def exit_late_layer_tail(self, saved: tuple, forward_batch: ForwardBatch) -> None:
+    def exit_late_layer_tail(
+        self, saved: Optional[tuple], forward_batch: ForwardBatch
+    ) -> None:
+        if saved is None:
+            self.tail_source_kv_layer_id = None
+            return
         (
             self.forward_metadata,
             forward_batch.positions,
@@ -5415,8 +5461,10 @@ class DeepseekV4AscendAttnBackend(
                 forward_batch.global_num_token_non_padded_cpu,
                 forward_batch.global_num_token_non_padded,
                 forward_batch.num_token_non_padded,
-                forward_batch.dp_real_rows_gpu,
+                dp_real_rows_gpu,
             ) = row_state
+            if self._decoder_replay:
+                forward_batch.dp_real_rows_gpu = dp_real_rows_gpu
         self.tail_source_kv_layer_id = None
         # The restored full metadata carries its own window layout.
         self._activate_request_window()
@@ -5619,6 +5667,9 @@ class DeepseekV4AscendAttnBackend(
                 "DSV4 prefill graph does not support TBO; disable "
                 "--enable-two-batch-overlap or --cuda-graph-backend-prefill=breakable."
             )
+        if self.bounded_prefill_graph:
+            state = Dsv41BoundedPrefillGraphMetadata.capture(self, forward_batch)
+            return state.metadata
         self.init_forward_metadata(forward_batch)
         # allocate() refreshes the eager metadata in place, so this object is
         # also the one the capture forward reads.
@@ -5646,6 +5697,9 @@ class DeepseekV4AscendAttnBackend(
         # live one.
         if forward_batch.can_run_tbo:
             raise RuntimeError("DSV4 prefill graph does not support TBO")
+        if self.bounded_prefill_graph:
+            state.replay(self, forward_batch)
+            return
         self.init_forward_metadata(forward_batch)
         state.refresh(
             backend=self,

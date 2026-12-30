@@ -25,7 +25,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     derive_attn_tp_size,
@@ -547,6 +547,23 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                     "--enable-decoder-swa-bounded-replay cannot be combined with "
                     f"{feature} yet; disable one of them."
                 )
+        if (
+            is_npu()
+            and cfg.cuda_graph_config.prefill.backend == Backend.BREAKABLE
+            and cfg.speculative_algorithm is None
+            and cfg.return_hidden_states_mode == "full"
+        ):
+            logger.warning(
+                "Using eager prefill on Ascend because FULL hidden states can "
+                "exceed the captured decoder replay tail."
+            )
+            declare_resolution(
+                server_args,
+                "validate_deepseek_v41_features",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+                ),
+            )
         return
 
     if cfg.enable_decoder_swa_bounded_replay is False:
